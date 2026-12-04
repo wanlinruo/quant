@@ -188,10 +188,15 @@ def test_daily_data_checks_historical_disagreement_with_massive(
 ) -> None:
     as_of = date(2026, 12, 3)
     disputed = as_of if difference_is_current else date(2026, 11, 27)
-    primary = SeriesProvider(last=as_of)
-    primary.source = "tiger"
-    secondary = SeriesProvider(last=as_of)
-    secondary.source = "sina"
+
+    class TigerSeries(SeriesProvider):
+        source = "tiger"
+
+    class SinaSeries(SeriesProvider):
+        source = "sina"
+
+    primary = TigerSeries(last=as_of)
+    secondary = SinaSeries(last=as_of)
     for symbol, close, secondary_close in [
         ("MU", 646.95, 653.53),
         ("NVDA", 150.49, 150.65),

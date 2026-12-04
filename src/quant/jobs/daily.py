@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from quant.core.settings import Settings
 from quant.data.events import live_earnings_path, load_earnings, load_events, sync_live_earnings
 from quant.data.pipeline import DataValidationError, ensure_bars
 from quant.data.providers.base import DataProvider, DataUnavailableError
+from quant.data.providers.massive import MassiveClient
 from quant.data.store import ParquetStore
 from quant.data.universe import (
     constituents_path,
@@ -50,7 +52,7 @@ from quant.data.universe_bars import (
     sync_universe_bars,
     universe_store,
 )
-from quant.data.validate import Report, compare_sources
+from quant.data.validate import DEFAULT_SOURCE_TOLERANCE, Report, compare_sources
 from quant.db.models import AccountSnapshotRow, Fill, PositionSnapshot, Signal
 from quant.engine.backtester import store_field_loader
 from quant.engine.executor import ET, ExecutionError, Executor
@@ -186,14 +188,74 @@ def daily_data(ctx: JobContext, d: date) -> str:
     fresh = fresh_warnings(warnings_state_path(ctx.settings.data_dir), warnings, d)
     if fresh:
         ctx.notifier.send(f"[{ctx.mode}] 数据提示 {d}", "\n".join(fresh), Level.WARNING)
-    if ctx.secondary is not None:
-        report = Report()
-        for s in symbols:
-            other = ctx.secondary.daily_bars(s, d - timedelta(days=COMPARE_DAYS), d)
-            report.extend(compare_sources(s, ctx.store.read_bars(s, start, d), other))
-        if not report.ok:
-            raise DataValidationError(report)
+    reconciled = _check_source_closes(ctx, symbols, start, d)
+    if reconciled:
+        extras.append(f"Massive 确认 {reconciled} 项历史收盘价")
     return "；".join([f"{len(symbols)} 个标的截至 {d}", *extras])
+
+
+def _check_source_closes(ctx: JobContext, symbols: Sequence[str], start: date, d: date) -> int:
+    secondary = ctx.secondary
+    if secondary is None:
+        return 0
+    key = _key(ctx.settings.massive_api_key)
+    referee = None
+    if (
+        key is not None
+        and ctx.mode == "paper"
+        and ctx.provider.source == "tiger"
+        and secondary.source == "sina"
+    ):
+        referee = MassiveClient(key, rate_limit_path=ctx.settings.data_dir / ".massive-rate")
+
+    references: dict[date, pd.DataFrame] = {}
+    report = Report()
+    confirmed = 0
+    for symbol in symbols:
+        primary = ctx.store.read_bars(symbol, start, d)
+        other = secondary.daily_bars(symbol, d - timedelta(days=COMPARE_DAYS), d)
+        for issue in compare_sources(symbol, primary, other):
+            day = issue.day
+            if referee is None or day is None or day >= d:
+                report.issues.append(issue)
+                continue
+            if day not in references:
+                try:
+                    references[day] = referee.grouped_daily(day)
+                except DataUnavailableError as error:
+                    log.warning(
+                        "Massive 无法复核历史收盘价 date=%s error=%s", day, type(error).__name__
+                    )
+                    references[day] = pd.DataFrame(columns=["symbol", "close"])
+            reference = references[day]
+            rows = reference.loc[reference["symbol"] == symbol, "close"]
+            if len(rows) == 1:
+                close = float(pd.to_numeric(rows.iloc[0], errors="coerce"))
+                ts = pd.Timestamp(day)
+                tiger = float(pd.to_numeric(primary.at[ts, "close"], errors="coerce"))
+                sina = float(pd.to_numeric(other.at[ts, "close"], errors="coerce"))
+                if (
+                    math.isfinite(close)
+                    and close > 0
+                    and math.isfinite(sina)
+                    and sina > 0
+                    and abs(tiger - close) / close <= DEFAULT_SOURCE_TOLERANCE
+                    and abs(close - sina) / sina > DEFAULT_SOURCE_TOLERANCE
+                ):
+                    log.warning(
+                        "历史收盘价复核 symbol=%s date=%s tiger=%s sina=%s massive=%s",
+                        symbol,
+                        day,
+                        tiger,
+                        sina,
+                        close,
+                    )
+                    confirmed += 1
+                    continue
+            report.issues.append(issue)
+    if not report.ok:
+        raise DataValidationError(report)
+    return confirmed
 
 
 def warnings_state_path(data_dir: Path) -> Path:
@@ -542,7 +604,7 @@ def market_data(ctx: JobContext, d: date) -> str:
     key = _key(ctx.settings.massive_api_key)
     if key is None:
         return "未配置 Massive key（QUANT_MASSIVE_API_KEY），跳过"
-    from quant.data.providers.massive import MassiveAuthError, MassiveClient
+    from quant.data.providers.massive import MassiveAuthError
     from quant.market.job import MarketDataPending, run_market_data
 
     holdings = _all_holdings(ctx) or set()
