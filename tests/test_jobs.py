@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from alembic import command
 from alembic.config import Config
+from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.orm import Session
 
@@ -18,7 +19,8 @@ from fakes import Clock, FakeBroker, Notes
 from quant.core.calendar import get_calendar
 from quant.core.settings import ScheduleSettings, Settings
 from quant.data.pipeline import DataValidationError
-from quant.data.providers.base import DataProvider, normalize_bars
+from quant.data.providers.base import DataProvider, DataUnavailableError, normalize_bars
+from quant.data.providers.massive import MassiveClient
 from quant.data.store import ParquetStore
 from quant.db.models import (
     AccountSnapshotRow,
@@ -164,6 +166,73 @@ def make_ctx(engine: Engine, tmp_path: Path, **kw: object) -> JobContext:
     else:
         ctx.sleep = lambda s: None
     return ctx
+
+
+@pytest.mark.parametrize(
+    ("reference", "difference_is_current", "accepted"),
+    [
+        ((646.95, 150.49), False, True),
+        ((646.95, 150.55), False, False),  # NVDA 与两边都在容差内
+        ((646.95, None), False, False),
+        (None, False, False),
+        ((646.95, 150.49), True, False),
+    ],
+)
+def test_daily_data_checks_historical_disagreement_with_massive(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    reference: tuple[float, float | None] | None,
+    difference_is_current: bool,
+    accepted: bool,
+) -> None:
+    as_of = date(2026, 12, 3)
+    disputed = as_of if difference_is_current else date(2026, 11, 27)
+
+    class TigerSeries(SeriesProvider):
+        source = "tiger"
+
+    class SinaSeries(SeriesProvider):
+        source = "sina"
+
+    primary = TigerSeries(last=as_of)
+    secondary = SinaSeries(last=as_of)
+    for symbol, close, secondary_close in [
+        ("MU", 646.95, 653.53),
+        ("NVDA", 150.49, 150.65),
+    ]:
+        bars = primary.frames["SPY"].copy()
+        bars[["open", "high", "low", "close", "adj_close"]] = close
+        primary.frames[symbol] = bars
+        secondary.frames[symbol] = bars.copy()
+        secondary.frames[symbol].loc[pd.Timestamp(disputed), "close"] = secondary_close
+    monkeypatch.setattr(daily, "_symbols", lambda ctx: ["MU", "NVDA"])
+    monkeypatch.setattr(daily, "sync_strategy_extras", lambda ctx, day: ([], []))
+    requests: list[date] = []
+
+    def grouped_daily(client: MassiveClient, day: date) -> pd.DataFrame:
+        requests.append(day)
+        if reference is None:
+            raise DataUnavailableError("Massive unavailable")
+        return pd.DataFrame({"symbol": ["MU", "NVDA"], "close": list(reference)})
+
+    monkeypatch.setattr(MassiveClient, "grouped_daily", grouped_daily)
+    with create_engine("sqlite://").connect() as connection:
+        ctx = make_ctx(connection.engine, tmp_path, provider=primary, secondary=secondary)
+        ctx.settings = ctx.settings.model_copy(
+            update={"trading_mode": "paper", "massive_api_key": SecretStr("test-only")}
+        )
+        if accepted:
+            summary = daily_data(ctx, as_of)
+            assert "Massive" in summary
+            assert "646.95" in caplog.text and "653.53" in caplog.text
+            assert "150.49" in caplog.text and "150.65" in caplog.text
+            assert ctx.store.read_bars("MU", disputed, disputed).iloc[0]["close"] == 646.95
+        else:
+            with pytest.raises(DataValidationError, match="source_diff") as error:
+                daily_data(ctx, as_of)
+            assert any(i.symbol == "NVDA" and i.day == disputed for i in error.value.report.issues)
+    assert requests == ([] if difference_is_current else [disputed])
 
 
 def status(engine: Engine, name: str, d: date) -> str | None:
