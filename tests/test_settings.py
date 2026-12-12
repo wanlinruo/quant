@@ -137,3 +137,17 @@ def test_env_maps_tiingo_key_and_backtest_source(monkeypatch: pytest.MonkeyPatch
     assert s.tiingo_api_key is not None and s.tiingo_api_key.get_secret_value() == "tk-secret"
     assert "tk-secret" not in repr(s) and "example.com" not in repr(s)
     assert s.tiingo.hourly == 50 and s.tiingo.monthly_symbols == 500
+
+
+def test_fractional_mode_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    # paper 模式禁止开启碎股（无论是环境变量覆盖还是直接构造）
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    monkeypatch.setenv("QUANT_EXECUTOR__ALLOW_FRACTIONAL", "true")
+    with pytest.raises(ConfigError, match="paper"):
+        load_settings(REPO_CONFIGS)
+
+    # sim 模式允许开启碎股
+    monkeypatch.setenv("TRADING_MODE", "sim")
+    s = load_settings(REPO_CONFIGS)
+    assert s.executor.allow_fractional is True
+    assert s.executor.fractional_scale == 4

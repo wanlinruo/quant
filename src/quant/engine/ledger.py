@@ -78,11 +78,12 @@ def _flows(
     amt: dict[tuple[date, str, Side], list[float]] = defaultdict(lambda: [0.0, 0.0])
     for f in fills:
         d = f.filled_at.astimezone(ET).date()
-        gross, comm = float(f.price) * f.qty, float(f.commission)
+        qf = float(f.qty)
+        gross, comm = float(f.price) * qf, float(f.commission)
         net[d][f.symbol] += gross + comm if f.side is Side.BUY else -(gross - comm)
         acc = amt[(d, f.symbol, f.side)]
         acc[0] += gross
-        acc[1] += f.qty
+        acc[1] += qf
     avg = {k: v[0] / v[1] for k, v in amt.items() if v[1]}
     return net, avg
 

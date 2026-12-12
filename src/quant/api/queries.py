@@ -86,7 +86,7 @@ def positions(s: Session, mode: Mode) -> list[Position]:
         .order_by(PositionSnapshot.market_value.desc())
     ).all()
     return [
-        Position(snapshot_date=r.snapshot_date, symbol=r.symbol, qty=r.qty,
+        Position(snapshot_date=r.snapshot_date, symbol=r.symbol, qty=float(r.qty),
                  avg_cost=float(r.avg_cost), market_value=float(r.market_value))
         for r in rows
     ]  # fmt: skip
@@ -130,9 +130,9 @@ def orders(s: Session, mode: Mode, limit: int = 200) -> list[OrderOut]:
     ).all()
     return [
         OrderOut(created_at=r.created_at, client_order_id=r.client_order_id, symbol=r.symbol,
-                 side=r.side, order_type=r.order_type, qty=r.qty,
+                 side=r.side, order_type=r.order_type, qty=float(r.qty),
                  limit_price=_opt(r.limit_price), reference_price=_opt(r.reference_price),
-                 status=r.status, filled_qty=r.filled_qty,
+                 status=r.status, filled_qty=float(r.filled_qty),
                  avg_fill_price=_opt(r.avg_fill_price), reason=r.reason or "")
         for r in rows
     ]  # fmt: skip
@@ -143,7 +143,7 @@ def fills(s: Session, mode: Mode, limit: int = 200) -> list[FillOut]:
         select(FillRow).where(FillRow.mode == mode).order_by(FillRow.filled_at.desc()).limit(limit)
     ).all()
     return [
-        FillOut(filled_at=r.filled_at, symbol=r.symbol, side=r.side, qty=r.qty,
+        FillOut(filled_at=r.filled_at, symbol=r.symbol, side=r.side, qty=float(r.qty),
                 price=float(r.price), commission=float(r.commission))
         for r in rows
     ]  # fmt: skip

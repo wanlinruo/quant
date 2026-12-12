@@ -67,7 +67,11 @@ def test_baseline_dated_last_close(engine: Engine, monkeypatch: pytest.MonkeyPat
     assert rc == 0 and "2026-10-28" in out and "***0000" in out
     with Session(engine) as s:
         snap = s.scalars(select(PositionSnapshot)).one()
-        assert (snap.snapshot_date, snap.symbol, snap.qty) == (date(2026, 10, 28), "QQQ", 10)
+        assert (snap.snapshot_date, snap.symbol, snap.qty) == (
+            date(2026, 10, 28),
+            "QQQ",
+            Decimal(10),
+        )
         assert expected_positions(s, "paper") == {"QQQ": 10}
 
 

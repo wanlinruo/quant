@@ -76,6 +76,9 @@ class ExecutorSettings(_Section):
     poll_seconds: float = Field(10, gt=0, le=300)
     # 收盘前多少分钟仍未完成则撤单并告警（PROJECT_PLAN 第 8 章）
     stop_before_close_minutes: int = Field(30, ge=0, le=120)
+    # 碎股下单开关（#134）：默认关闭（整股）；paper 模式禁止开启
+    allow_fractional: bool = False
+    fractional_scale: int = Field(4, ge=1, le=5)
 
 
 class RiskSettings(_Section):
@@ -196,6 +199,14 @@ class Settings(BaseSettings):
     @classmethod
     def _expand(cls, v: Path | None) -> Path | None:
         return v.expanduser() if v is not None else None
+
+    @model_validator(mode="after")
+    def _check_fractional_mode(self) -> Settings:
+        if self.trading_mode == "paper" and self.executor.allow_fractional:
+            raise ConfigError(
+                "TRADING_MODE=paper 模拟账户不支持碎股，禁止开启 executor.allow_fractional"
+            )
+        return self
 
     @classmethod
     def settings_customise_sources(

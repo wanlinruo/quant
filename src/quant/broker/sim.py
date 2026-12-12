@@ -24,6 +24,7 @@ from quant.core.models import (
     AccountSnapshot,
     Bar,
     Fill,
+    FractionalSupport,
     OrderRequest,
     OrderState,
     OrderStatus,
@@ -31,6 +32,7 @@ from quant.core.models import (
     Position,
     Quote,
     Side,
+    check_shares,
 )
 from quant.core.settings import CostSettings
 
@@ -91,11 +93,12 @@ class CostModel:
         factor = 1 + self.slippage if side is Side.BUY else 1 - self.slippage
         return (open_price * factor).quantize(_PRICE_STEP, ROUND_HALF_UP)
 
-    def commission(self, qty: int, notional: Decimal | None = None) -> Decimal:
-        """一笔订单的佣金 + 平台费；notional（成交额）给出时按 max_fee_pct 封顶。"""
+    def commission(self, qty: Decimal | int, notional: Decimal | None = None) -> Decimal:
+        """一笔订单的佣金 + 平台费；notional 给出时两项各自独立按 max_fee_pct 封顶。"""
+        q = check_shares("qty", qty)
         parts = [
-            max(self.commission_per_share * qty, self.min_commission),
-            max(self.platform_per_share * qty, self.platform_min)
+            max(self.commission_per_share * q, self.min_commission),
+            max(self.platform_per_share * q, self.platform_min)
             if self.platform_per_share or self.platform_min
             else Decimal(0),
         ]
@@ -106,16 +109,24 @@ class CostModel:
 
 
 class SimBroker(Broker):
-    def __init__(self, cash: Decimal, costs: CostModel, start: date) -> None:
+    def __init__(
+        self,
+        cash: Decimal,
+        costs: CostModel,
+        start: date,
+        *,
+        allow_fractional: bool = False,
+    ) -> None:
         if not isinstance(cash, Decimal) or cash < 0:
             raise ValueError(f"初始资金必须是非负 Decimal：{cash!r}")
         self._cash = cash
         self._costs = costs
         self._today = start
+        self._allow_fractional = allow_fractional
         self._last_bar_day: date | None = None
         self._bars_today: dict[str, Bar] | None = None  # 开盘后、收盘前的当日日线
         self._seq = 0
-        self._qty: dict[str, int] = {}
+        self._qty: dict[str, Decimal] = {}
         self._cost_basis: dict[str, Decimal] = {}  # 持仓总成本（不含佣金）
         self._last: dict[str, Decimal] = {}  # 最近收盘价
         self._orders: dict[str, OrderStatus] = {}
@@ -184,10 +195,10 @@ class SimBroker(Broker):
                 self._finish(order, OrderState.REJECTED, at, "资金不足")
                 return None
             self._cash -= gross + fee
-            self._qty[order.symbol] = self._qty.get(order.symbol, 0) + qty
+            self._qty[order.symbol] = self._qty.get(order.symbol, Decimal(0)) + qty
             self._cost_basis[order.symbol] = self._cost_basis.get(order.symbol, Decimal(0)) + gross
         else:
-            held = self._qty.get(order.symbol, 0)
+            held = self._qty.get(order.symbol, Decimal(0))
             if qty > held:
                 self._finish(order, OrderState.REJECTED, at, f"卖出 {qty} 超过持仓 {held}")
                 return None
@@ -246,6 +257,8 @@ class SimBroker(Broker):
     def place_order(self, req: OrderRequest) -> str:
         if req.client_order_id in self._client_ids:
             raise ValueError(f"重复的 client_order_id：{req.client_order_id}")
+        if not self._allow_fractional and req.qty != req.qty.to_integral_value():
+            raise ValueError(f"SimBroker 未开启碎股，拒绝委托 {req.qty} 股")
         self._seq += 1
         order_id = f"SIM-{self._seq}"
         self._client_ids.add(req.client_order_id)
@@ -255,7 +268,7 @@ class SimBroker(Broker):
             symbol=req.symbol,
             side=req.side,
             qty=req.qty,
-            filled_qty=0,
+            filled_qty=Decimal(0),
             state=OrderState.SUBMITTED,
             updated_at=self._now(),
             limit_price=req.limit_price if req.order_type is OrderType.LIMIT else None,
@@ -278,3 +291,9 @@ class SimBroker(Broker):
 
     def get_open_orders(self) -> list[OrderStatus]:
         return [self._orders[oid] for oid in self._pending]
+
+    def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
+        cap = (
+            FractionalSupport.SUPPORTED if self._allow_fractional else FractionalSupport.UNSUPPORTED
+        )
+        return {s: cap for s in symbols}

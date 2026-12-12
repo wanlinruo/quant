@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from quant.broker.base import Broker
 from quant.core.calendar import TradingCalendar, get_calendar
+from quant.core.models import format_qty
 from quant.core.settings import Settings
 from quant.data.events import live_earnings_path, load_earnings, load_events, sync_live_earnings
 from quant.data.pipeline import DataValidationError, ensure_bars
@@ -519,11 +520,13 @@ def daily_report(ctx: JobContext, d: date) -> str:
             .order_by(Fill.filled_at)
         ).all()
         fill_lines = [
-            f"成交明细：{f.side} {f.symbol} {f.qty} 股，价格 {f.price:.2f}" for f in fills
+            f"成交明细：{f.side} {f.symbol} {format_qty(f.qty)} 股，价格 {f.price:.2f}"
+            for f in fills
         ]
     nlv = account.net_liquidation
     pos_lines = [
-        f"持仓明细：{p.symbol} {p.qty} 股，{p.market_value:,.2f}（{p.market_value / nlv:.1%}）"
+        f"持仓明细：{p.symbol} {format_qty(p.qty)} 股，"
+        f"{p.market_value:,.2f}（{p.market_value / nlv:.1%}）"
         for p in sorted(positions.values(), key=lambda p: p.symbol)
     ]
     body = "\n".join(

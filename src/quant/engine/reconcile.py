@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -19,28 +20,38 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from quant.broker.base import Broker
-from quant.core.models import AccountSnapshot, Position
+from quant.core.models import AccountSnapshot, Position, check_shares, format_qty
 from quant.db.models import AccountSnapshotRow, Fill, PositionSnapshot, SystemFlag
 
 ET = ZoneInfo("America/New_York")
 TRADING_ENABLED = "trading_enabled"
 HALT_REASON = "halt_reason"
+_ZERO = Decimal(0)
 
 
 @dataclass(frozen=True)
 class Mismatch:
     symbol: str
-    expected: int
-    actual: int
+    expected: Decimal
+    actual: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "expected", check_shares("expected", self.expected))
+        object.__setattr__(self, "actual", check_shares("actual", self.actual))
 
     def __str__(self) -> str:
-        return f"{self.symbol}: 本地 {self.expected} 股，券商 {self.actual} 股"
+        diff = self.actual - self.expected
+        sign = "+" if diff > 0 else ""
+        return (
+            f"{self.symbol}: 本地 {format_qty(self.expected)} 股，"
+            f"券商 {format_qty(self.actual)} 股（差 {sign}{format_qty(diff)}）"
+        )
 
 
 @dataclass
 class ReconcileResult:
-    expected: dict[str, int]
-    actual: dict[str, int]
+    expected: dict[str, Decimal]
+    actual: dict[str, Decimal]
     mismatches: list[Mismatch] = field(default_factory=list)
 
     @property
@@ -51,33 +62,37 @@ class ReconcileResult:
         return "对账一致" if self.ok else "对账不一致：" + "；".join(map(str, self.mismatches))
 
 
-def expected_positions(session: Session, mode: str) -> dict[str, int]:
+def expected_positions(session: Session, mode: str) -> dict[str, Decimal]:
     last = session.scalar(
         select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
     )
-    qty: dict[str, int] = {}
+    qty: dict[str, Decimal] = {}
     if last is not None:
         for p in session.scalars(
             select(PositionSnapshot).where(
                 PositionSnapshot.mode == mode, PositionSnapshot.snapshot_date == last
             )
         ):
-            qty[p.symbol] = p.qty
+            qty[p.symbol] = Decimal(p.qty)
     fills = session.scalars(select(Fill).where(Fill.mode == mode).order_by(Fill.filled_at))
     for f in fills:
         if last is not None and f.filled_at.astimezone(ET).date() <= last:
             continue  # 已包含在快照中
         sign = 1 if f.side == "BUY" else -1
-        qty[f.symbol] = qty.get(f.symbol, 0) + sign * f.qty
+        qty[f.symbol] = qty.get(f.symbol, _ZERO) + sign * Decimal(f.qty)
     return {s: q for s, q in qty.items() if q != 0}
 
 
-def compare(expected: Mapping[str, int], actual: Mapping[str, int]) -> list[Mismatch]:
-    return [
-        Mismatch(s, expected.get(s, 0), actual.get(s, 0))
-        for s in sorted(set(expected) | set(actual))
-        if expected.get(s, 0) != actual.get(s, 0)
-    ]
+def compare(
+    expected: Mapping[str, Decimal | int], actual: Mapping[str, Decimal | int]
+) -> list[Mismatch]:
+    out: list[Mismatch] = []
+    for s in sorted(set(expected) | set(actual)):
+        exp = check_shares(f"expected[{s}]", expected.get(s, _ZERO))
+        act = check_shares(f"actual[{s}]", actual.get(s, _ZERO))
+        if exp != act:
+            out.append(Mismatch(s, exp, act))
+    return out
 
 
 def _set_flag(session: Session, key: str, value: str) -> None:

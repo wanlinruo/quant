@@ -370,3 +370,53 @@ def test_ledger_migration_down_and_up_keeps_runs(engine: Engine) -> None:
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM backtest_trades")).scalar_one() == 0
+
+
+@pytest.mark.db
+@needs_db
+def test_fractional_qty_migration_blocks_truncation_on_downgrade(engine: Engine) -> None:
+    from sqlalchemy import delete
+    from sqlalchemy.orm import Session
+
+    cfg = _alembic_cfg()
+    with Session(engine) as s, s.begin():
+        s.add(
+            Order(
+                client_order_id="2026-12-12-combo-NVDA-BUY-1",
+                broker_order_id="B-FRAC-1",
+                mode="sim",
+                symbol="NVDA",
+                side="BUY",
+                order_type="LMT",
+                qty=Decimal("1.2345"),
+                limit_price=Decimal("150.00"),
+                status="FILLED",
+                filled_qty=Decimal("1.2345"),
+            )
+        )
+    # 存在非整数股数时，降级必须拒绝以防静默截断
+    with pytest.raises(RuntimeError, match="拒绝降级"):
+        command.downgrade(cfg, "f4a2c8d19e73")
+
+    # 清除小数记录、只留整数后可安全降级并重新升级
+    with Session(engine) as s, s.begin():
+        s.execute(delete(Order))
+        s.add(
+            Order(
+                client_order_id="2026-12-12-combo-NVDA-BUY-2",
+                broker_order_id="B-INT-1",
+                mode="sim",
+                symbol="NVDA",
+                side="BUY",
+                order_type="LMT",
+                qty=Decimal("10"),
+                limit_price=Decimal("150.00"),
+                status="FILLED",
+                filled_qty=Decimal("10"),
+            )
+        )
+    command.downgrade(cfg, "f4a2c8d19e73")
+    command.upgrade(cfg, "head")
+    with Session(engine) as s:
+        row = s.query(Order).filter_by(client_order_id="2026-12-12-combo-NVDA-BUY-2").one()
+        assert row.qty == Decimal("10")

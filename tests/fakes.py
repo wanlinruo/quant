@@ -9,6 +9,7 @@ from quant.broker.base import Broker
 from quant.broker.tiger import BrokerError
 from quant.core.models import (
     AccountSnapshot,
+    FractionalSupport,
     OrderRequest,
     OrderState,
     OrderStatus,
@@ -37,10 +38,10 @@ class FakeBroker(Broker):
     """下单时按 behavior 决定结果：fill 立即按限价全部成交，partial 成交一半后挂着，
     hang 一直挂着直到撤单，reject 被拒，error 抛出 BrokerError（结果未知）。"""
 
-    def __init__(self, clock: Clock, cash: str, positions: dict[str, int]) -> None:
+    def __init__(self, clock: Clock, cash: str, positions: Mapping[str, Decimal | int]) -> None:
         self.clock = clock
         self.cash = D(cash)
-        self.pos = dict(positions)
+        self.pos: dict[str, Decimal] = {k: D(v) for k, v in positions.items()}
         self.prices = {"SPY": D("600"), "QQQ": D("500"), "TLT": D("90"), "GLD": D("250"),
                        "SHY": D("82")}  # fmt: skip
         self.quote_time = clock.now() - timedelta(minutes=15)
@@ -48,6 +49,14 @@ class FakeBroker(Broker):
         self.orders: dict[str, OrderStatus] = {}
         self.placed: list[OrderRequest] = []
         self.cancelled: list[str] = []
+        self.fractional_caps: dict[str, FractionalSupport] | None = None
+        self.fractional_calls = 0
+
+    def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
+        self.fractional_calls += 1
+        if self.fractional_caps is not None:
+            return {s: self.fractional_caps.get(s, FractionalSupport.UNKNOWN) for s in symbols}
+        return {s: FractionalSupport.UNSUPPORTED for s in symbols}
 
     def get_account(self) -> AccountSnapshot:
         mv = sum((self.prices[s] * q for s, q in self.pos.items()), D(0))
@@ -61,10 +70,10 @@ class FakeBroker(Broker):
     def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
         return {s: Quote(s, self.prices[s], self.quote_time, delayed=True) for s in symbols}
 
-    def _fill(self, st: OrderStatus, qty: int) -> OrderStatus:
+    def _fill(self, st: OrderStatus, qty: Decimal) -> OrderStatus:
         assert st.limit_price is not None
         sign = 1 if st.side is Side.BUY else -1
-        self.pos[st.symbol] = self.pos.get(st.symbol, 0) + sign * qty
+        self.pos[st.symbol] = self.pos.get(st.symbol, D(0)) + sign * qty
         self.cash -= sign * st.limit_price * qty + D(1)
         filled = st.filled_qty + qty
         state = OrderState.FILLED if filled == st.qty else OrderState.PARTIALLY_FILLED
@@ -79,14 +88,18 @@ class FakeBroker(Broker):
             raise BrokerError("网络超时")
         self.placed.append(req)
         oid = str(1000 + len(self.placed))
-        st = OrderStatus(oid, req.client_order_id, req.symbol, req.side, req.qty, 0,
+        st = OrderStatus(oid, req.client_order_id, req.symbol, req.side, req.qty, D(0),
                          OrderState.SUBMITTED, self.clock.now(), req.limit_price)  # fmt: skip
         if how == "fill":
             st = self._fill(st, req.qty)
         elif how == "partial":
-            st = self._fill(st, req.qty // 2)
+            step = D("1") if req.qty == req.qty.to_integral_value() else D("0.0001")
+            st = self._fill(st, (req.qty / 2).quantize(step))
+        elif how == "partial_dust":
+            # 成交至仅剩 0.0001 股（低于 $1 残单）
+            st = self._fill(st, req.qty - D("0.0001"))
         elif how == "reject":
-            st = OrderStatus(oid, req.client_order_id, req.symbol, req.side, req.qty, 0,
+            st = OrderStatus(oid, req.client_order_id, req.symbol, req.side, req.qty, D(0),
                              OrderState.REJECTED, self.clock.now(), req.limit_price,
                              reason="资金不足")  # fmt: skip
         self.orders[oid] = st

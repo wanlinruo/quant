@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Literal, Protocol
 
 import pandas as pd
@@ -157,11 +157,16 @@ def contributions(
 
 
 class FillLike(Protocol):
-    symbol: str
-    side: str
-    qty: int
-    price: Decimal
-    filled_at: datetime
+    @property
+    def symbol(self) -> str: ...
+    @property
+    def side(self) -> str: ...
+    @property
+    def qty(self) -> Decimal | int | float: ...
+    @property
+    def price(self) -> Decimal: ...
+    @property
+    def filled_at(self) -> datetime: ...
 
 
 @dataclass(frozen=True)
@@ -169,7 +174,7 @@ class ClosedTrade:
     symbol: str
     open_date: date
     close_date: date
-    qty: int
+    qty: float
     open_price: float
     close_price: float
     pnl: float
@@ -181,7 +186,7 @@ class ClosedTrade:
 class _Lot:
     opened: date
     price: float
-    qty: int
+    qty: Decimal
 
 
 def closed_trades(fills: Sequence[FillLike]) -> list[ClosedTrade]:
@@ -190,17 +195,19 @@ def closed_trades(fills: Sequence[FillLike]) -> list[ClosedTrade]:
     out: list[ClosedTrade] = []
     for f in sorted(fills, key=lambda x: x.filled_at):
         price, day = float(f.price), f.filled_at.date()
+        f_qty = f.qty if isinstance(f.qty, Decimal) else Decimal(str(f.qty))
         if f.side.upper() == "BUY":
-            lots.setdefault(f.symbol, []).append(_Lot(day, price, f.qty))
+            lots.setdefault(f.symbol, []).append(_Lot(day, price, f_qty))
             continue
-        remaining = f.qty
+        remaining = f_qty
         queue = lots.get(f.symbol, [])
         while remaining > 0 and queue:
             lot = queue[0]
             n = min(remaining, lot.qty)
+            nf = float(n)
             out.append(ClosedTrade(
-                symbol=f.symbol, open_date=lot.opened, close_date=day, qty=n,
-                open_price=lot.price, close_price=price, pnl=(price - lot.price) * n,
+                symbol=f.symbol, open_date=lot.opened, close_date=day, qty=nf,
+                open_price=lot.price, close_price=price, pnl=(price - lot.price) * nf,
                 ret=price / lot.price - 1 if lot.price else 0.0, days=(day - lot.opened).days,
             ))  # fmt: skip
             remaining -= n
@@ -269,11 +276,13 @@ def signal_state(
     return None
 
 
-def estimate_commission(qty: int, price: float, costs: CostSettings) -> float | None:
+def estimate_commission(
+    qty: Decimal | int | float, price: float, costs: CostSettings
+) -> float | None:
     """一笔订单的佣金 + 平台费估算（与 SimBroker 的成本模型同一公式）；佣金未配置时为 None。"""
     if costs.commission_per_share is None or costs.min_commission is None:
         return None
-    q = Decimal(qty)
+    q = qty if isinstance(qty, Decimal) else Decimal(str(qty))
     parts = [max(costs.commission_per_share * q, costs.min_commission)]
     if costs.platform_per_share or costs.platform_min:
         parts.append(max(costs.platform_per_share * q, costs.platform_min))
@@ -305,13 +314,13 @@ def atr_pct(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 14) -> f
 class PreviewOrder:
     symbol: str
     side: Literal["BUY", "SELL"]
-    qty: int
+    qty: float
     weight_from: float
     weight_to: float  # 目标权重（未扣现金缓冲）
 
 
 def preview_orders(
-    positions: Mapping[str, int],
+    positions: Mapping[str, Decimal | int | float],
     target_weights: Mapping[str, float],
     prices: Mapping[str, float],
     *,
@@ -319,6 +328,7 @@ def preview_orders(
     cash_buffer: float,
     min_weight_diff: float,
     min_trade_usd: float,
+    qty_scale: int = 0,
 ) -> list[PreviewOrder]:
     """按执行器的规则（quant.engine.orders.plan_orders，修改时两边同步）列出会下的单：
 
@@ -329,22 +339,30 @@ def preview_orders(
     out: list[PreviewOrder] = []
     if net_liquidation <= 0:
         return out
-    investable = net_liquidation * (1 - cash_buffer)
+    investable = Decimal(str(net_liquidation)) * (Decimal(1) - Decimal(str(cash_buffer)))
+    step = Decimal(1) if qty_scale == 0 else Decimal(10) ** -qty_scale
     for sym in sorted(set(positions) | set(target_weights)):
         price = prices.get(sym)
         if not price or price <= 0:
             continue
         w = float(target_weights.get(sym, 0.0))
-        current = int(positions.get(sym, 0))
-        target = math.floor(investable * w / price) if w > 0 else 0
+        raw_cur = positions.get(sym, 0)
+        current = raw_cur if isinstance(raw_cur, Decimal) else Decimal(str(raw_cur))
+        target = (
+            (investable * Decimal(str(w)) / Decimal(str(price))).quantize(
+                step, rounding=ROUND_FLOOR
+            )
+            if w > 0
+            else Decimal(0)
+        )
         diff = target - current
         if diff == 0:
             continue
-        current_w = current * price / net_liquidation
+        current_w = float(current) * price / net_liquidation
         if target != 0:
-            too_small = abs(diff) * price < min_trade_usd
+            too_small = float(abs(diff)) * price < min_trade_usd
             drift = abs(w * (1 - cash_buffer) - current_w) < min_weight_diff
             if too_small or (drift and current != 0):
                 continue
-        out.append(PreviewOrder(sym, "BUY" if diff > 0 else "SELL", abs(diff), current_w, w))
+        out.append(PreviewOrder(sym, "BUY" if diff > 0 else "SELL", float(abs(diff)), current_w, w))
     return out

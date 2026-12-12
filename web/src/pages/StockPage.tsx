@@ -11,7 +11,7 @@ import { Tabs } from "../components/Tabs";
 import { CandleChart, type TradeMark } from "../charts/CandleChart";
 import { useApi } from "../hooks/useApi";
 import { toCandles } from "../lib/candles";
-import { compact, num, pct, signedPct } from "../lib/format";
+import { compact, num, pct, qty, signedPct } from "../lib/format";
 import { etParts, etYearsAgo, formatDateTimeET, toETDate } from "../lib/time";
 import { useShell } from "../shell";
 
@@ -321,7 +321,7 @@ function StrategyTab({ p, account, focus, onFocus }: { p: StockProfile | null; a
                       <tr key={`${f.filled_at}-${i}`} className="click" aria-selected={focus === d} onClick={() => onFocus(d)}>
                         <td>{formatDateTimeET(f.filled_at)}</td>
                         <td><span className={`pill ${f.side === "BUY" ? "ok" : "err"}`}>{f.side === "BUY" ? "买入" : "卖出"}</span></td>
-                        <td className="r num">{f.qty}</td>
+                        <td className="r num">{qty(f.qty)}</td>
                         <td className="r num">{num(f.price)}</td>
                         <td className="r num">{num(f.commission)}</td>
                       </tr>

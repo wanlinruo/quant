@@ -1,7 +1,7 @@
 """领域模型：与券商 SDK 无关，tigeropen 类型只出现在 broker/tiger.py、data/providers/tiger.py。
 
 约定（PROJECT_PLAN 6.1）：
-- 金额、价格用 Decimal（拒绝 float，避免二进制误差）；股数用 int（不支持碎股）；权重用 float。
+- 金额、价格、股数用 Decimal（拒绝 float）；股数上限 MAX_SHARE_SCALE = 5；权重用 float。
 - 时间戳必须带时区；交易日用 date（美东）。
 - 所有模型不可变。
 """
@@ -17,6 +17,19 @@ from enum import StrEnum
 # 美股代码：大写字母开头，可含数字与 .（如 BRK.B）；不含 -，保证 client_order_id 可解析
 _SYMBOL_RE = re.compile(r"[A-Z][A-Z0-9.]{0,9}")
 _STRATEGY_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+# 美股碎股协议硬上限：最多 5 位小数（最小 0.00001 股）
+MAX_SHARE_SCALE = 5
+MIN_SHARE_QTY = Decimal("0.00001")
+_ZERO = Decimal(0)
+
+
+class FractionalSupport(StrEnum):
+    """标的碎股能力三态（显式区分支持、不支持与未知，消除 None 二义性）。"""
+
+    SUPPORTED = "supported"
+    UNSUPPORTED = "unsupported"
+    UNKNOWN = "unknown"
 
 
 class Side(StrEnum):
@@ -65,9 +78,35 @@ def _check_money(name: str, v: Decimal | None, *, positive: bool = False) -> Non
 
 def _check_qty(name: str, v: int, *, positive: bool = False) -> None:
     if not isinstance(v, int) or isinstance(v, bool):
-        raise TypeError(f"{name} 必须是 int（不支持碎股），收到 {type(v).__name__}")
+        raise TypeError(f"{name} 必须是 int，收到 {type(v).__name__}")
     if v < 0 or (positive and v == 0):
         raise ValueError(f"{name} 非法：{v}")
+
+
+def check_shares(name: str, v: Decimal | int, *, positive: bool = False) -> Decimal:
+    """校验并规范化股数为 Decimal（接受 Decimal/int，拒绝 float/bool，最多 5 位小数）。"""
+    if isinstance(v, bool) or not isinstance(v, (int, Decimal)):
+        raise TypeError(f"{name} 必须是 Decimal 或 int（禁止 float），收到 {type(v).__name__}")
+    d = Decimal(v) if isinstance(v, int) else v
+    if not d.is_finite():
+        raise ValueError(f"{name} 不是有限数：{d}")
+    if d < 0 or (positive and d == 0):
+        raise ValueError(f"{name} 非法：{d}")
+    # 定点无损检查：不依赖全局 Decimal context，确保小数位 <= MAX_SHARE_SCALE
+    if d != d.quantize(MIN_SHARE_QTY):
+        raise ValueError(f"{name} 精度超过 {MAX_SHARE_SCALE} 位小数：{d}")
+    return d
+
+
+def format_qty(v: Decimal | int) -> str:
+    """格式化股数：完整保留有效小数位、去尾零、整股无小数点、绝不使用科学计数法。"""
+    d = Decimal(v) if isinstance(v, int) else v
+    if not d.is_finite():
+        return str(d)
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
 
 
 def _check_aware(name: str, v: datetime) -> None:
@@ -125,13 +164,20 @@ class Quote:
 @dataclass(frozen=True, slots=True)
 class Position:
     symbol: str
-    qty: int
+    qty: Decimal
     avg_cost: Decimal
     market_value: Decimal
+    salable_qty: Decimal | None = None
 
     def __post_init__(self) -> None:
         _check_symbol(self.symbol)
-        _check_qty("qty", self.qty)  # 不做空，持仓不为负
+        qty = check_shares("qty", self.qty)  # 不做空，持仓不为负
+        object.__setattr__(self, "qty", qty)
+        if self.salable_qty is not None:
+            salable = check_shares("salable_qty", self.salable_qty)
+            if salable > qty:
+                raise ValueError(f"可卖数量 {format_qty(salable)} 超过持仓数量 {format_qty(qty)}")
+            object.__setattr__(self, "salable_qty", salable)
         _check_money("avg_cost", self.avg_cost)
         _check_money("market_value", self.market_value)
 
@@ -204,13 +250,13 @@ class OrderRequest:
     client_order_id: str
     symbol: str
     side: Side
-    qty: int
+    qty: Decimal
     order_type: OrderType = OrderType.LIMIT
     limit_price: Decimal | None = None
 
     def __post_init__(self) -> None:
         _check_symbol(self.symbol)
-        _check_qty("qty", self.qty, positive=True)
+        object.__setattr__(self, "qty", check_shares("qty", self.qty, positive=True))
         _check_money("limit_price", self.limit_price, positive=True)
         if (self.order_type is OrderType.LIMIT) != (self.limit_price is not None):
             raise ValueError("限价单必须有 limit_price，市价单不得有 limit_price")
@@ -232,8 +278,8 @@ class OrderStatus:
     client_order_id: str | None
     symbol: str
     side: Side
-    qty: int
-    filled_qty: int
+    qty: Decimal
+    filled_qty: Decimal
     state: OrderState
     updated_at: datetime
     limit_price: Decimal | None = None
@@ -244,17 +290,19 @@ class OrderStatus:
 
     def __post_init__(self) -> None:
         _check_symbol(self.symbol)
-        _check_qty("qty", self.qty, positive=True)
-        _check_qty("filled_qty", self.filled_qty)
-        if self.filled_qty > self.qty:
-            raise ValueError(f"成交数量 {self.filled_qty} 超过委托数量 {self.qty}")
+        qty = check_shares("qty", self.qty, positive=True)
+        filled = check_shares("filled_qty", self.filled_qty)
+        object.__setattr__(self, "qty", qty)
+        object.__setattr__(self, "filled_qty", filled)
+        if filled > qty:
+            raise ValueError(f"成交数量 {format_qty(filled)} 超过委托数量 {format_qty(qty)}")
         _check_money("limit_price", self.limit_price, positive=True)
         _check_money("avg_fill_price", self.avg_fill_price, positive=True)
         _check_money("commission", self.commission)
         _check_aware("updated_at", self.updated_at)
 
     @property
-    def remaining_qty(self) -> int:
+    def remaining_qty(self) -> Decimal:
         return self.qty - self.filled_qty
 
 
@@ -263,14 +311,14 @@ class Fill:
     order_id: str
     symbol: str
     side: Side
-    qty: int
+    qty: Decimal
     price: Decimal
     commission: Decimal
     filled_at: datetime
 
     def __post_init__(self) -> None:
         _check_symbol(self.symbol)
-        _check_qty("qty", self.qty, positive=True)
+        object.__setattr__(self, "qty", check_shares("qty", self.qty, positive=True))
         _check_money("price", self.price, positive=True)
         _check_money("commission", self.commission)
         if self.commission < 0:

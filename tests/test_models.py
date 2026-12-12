@@ -16,6 +16,7 @@ from quant.core.models import (
     Position,
     Quote,
     Side,
+    format_qty,
     make_client_order_id,
     parse_client_order_id,
 )
@@ -87,40 +88,47 @@ class TestOrderRequest:
     CID = "2026-10-29-etf_momentum-SPY-BUY-1"
 
     def test_limit_order(self) -> None:
-        req = OrderRequest(self.CID, "SPY", Side.BUY, 10, limit_price=D("580.25"))
+        req = OrderRequest(self.CID, "SPY", Side.BUY, D(10), limit_price=D("580.25"))
         assert req.order_type is OrderType.LIMIT
         assert req.notional == D("5802.50")
 
     def test_float_price_rejected(self) -> None:
         with pytest.raises(TypeError, match="Decimal"):
-            OrderRequest(self.CID, "SPY", Side.BUY, 10, limit_price=580.25)  # type: ignore[arg-type]
+            OrderRequest(self.CID, "SPY", Side.BUY, D(10), limit_price=580.25)  # type: ignore[arg-type]
 
-    def test_fractional_qty_rejected(self) -> None:
-        with pytest.raises(TypeError, match="碎股"):
+    def test_float_qty_rejected(self) -> None:
+        with pytest.raises(TypeError, match="Decimal"):
             OrderRequest(self.CID, "SPY", Side.BUY, 1.5, limit_price=D("1"))  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("qty", [0, -1])
-    def test_non_positive_qty(self, qty: int) -> None:
+    def test_decimal_fractional_qty_and_scale_limit(self) -> None:
+        req = OrderRequest(self.CID, "SPY", Side.BUY, D("1.23456"), limit_price=D("100"))
+        assert req.qty == D("1.23456")
+        assert req.notional == D("123.45600")
+        with pytest.raises(ValueError, match="5 位小数"):
+            OrderRequest(self.CID, "SPY", Side.BUY, D("1.234567"), limit_price=D("100"))
+
+    @pytest.mark.parametrize("qty", [D(0), D(-1)])
+    def test_non_positive_qty(self, qty: Decimal) -> None:
         with pytest.raises(ValueError):
             OrderRequest(self.CID, "SPY", Side.BUY, qty, limit_price=D("1"))
 
     def test_limit_requires_price(self) -> None:
         with pytest.raises(ValueError, match="limit_price"):
-            OrderRequest(self.CID, "SPY", Side.BUY, 1)
+            OrderRequest(self.CID, "SPY", Side.BUY, D(1))
         with pytest.raises(ValueError, match="limit_price"):
-            OrderRequest(self.CID, "SPY", Side.BUY, 1, OrderType.MARKET, D("1"))
-        assert OrderRequest(self.CID, "SPY", Side.BUY, 1, OrderType.MARKET).notional is None
+            OrderRequest(self.CID, "SPY", Side.BUY, D(1), OrderType.MARKET, D("1"))
+        assert OrderRequest(self.CID, "SPY", Side.BUY, D(1), OrderType.MARKET).notional is None
 
     def test_client_order_id_must_match(self) -> None:
         with pytest.raises(ValueError, match="不一致"):
-            OrderRequest(self.CID, "QQQ", Side.BUY, 1, limit_price=D("1"))
+            OrderRequest(self.CID, "QQQ", Side.BUY, D(1), limit_price=D("1"))
         with pytest.raises(ValueError, match="不一致"):
-            OrderRequest(self.CID, "SPY", Side.SELL, 1, limit_price=D("1"))
+            OrderRequest(self.CID, "SPY", Side.SELL, D(1), limit_price=D("1"))
 
     def test_frozen(self) -> None:
-        req = OrderRequest(self.CID, "SPY", Side.BUY, 1, limit_price=D("1"))
+        req = OrderRequest(self.CID, "SPY", Side.BUY, D(1), limit_price=D("1"))
         with pytest.raises(FrozenInstanceError):
-            req.qty = 2  # type: ignore[misc]
+            req.qty = D(2)  # type: ignore[misc]
 
 
 class TestQuote:
@@ -150,32 +158,44 @@ def test_bar_ohlc_consistency() -> None:
 
 
 def test_position_and_account() -> None:
-    Position("TLT", 100, D("88.5"), D("8900"))
+    Position("TLT", D(100), D("88.5"), D("8900"))
     with pytest.raises(ValueError):
-        Position("TLT", -1, D("88.5"), D("0"))
+        Position("TLT", D(-1), D("88.5"), D("0"))
     acct = AccountSnapshot(D("1000"), D("1000000"), D("1000"), datetime.now(UTC))
     assert acct.currency == "USD"
 
 
 def test_order_status() -> None:
     st = OrderStatus(
-        "123", "2026-10-29-etf_momentum-SPY-BUY-1", "SPY", Side.BUY, 10, 4,
+        "123", "2026-10-29-etf_momentum-SPY-BUY-1", "SPY", Side.BUY, D(10), D(4),
         OrderState.PARTIALLY_FILLED, NOW, limit_price=D("580"),
     )  # fmt: skip
-    assert st.remaining_qty == 6
+    assert st.remaining_qty == D(6)
     assert not st.state.is_terminal
     assert OrderState.CANCELLED.is_terminal
     with pytest.raises(ValueError, match="超过"):
-        OrderStatus("1", None, "SPY", Side.BUY, 1, 2, OrderState.FILLED, NOW)
+        OrderStatus("1", None, "SPY", Side.BUY, D(1), D(2), OrderState.FILLED, NOW)
 
 
 def test_fill() -> None:
-    f = Fill("1", "GLD", Side.BUY, 3, D("190.10"), D("1.99"), NOW)
+    f = Fill("1", "GLD", Side.BUY, D(3), D("190.10"), D("1.99"), NOW)
     assert f.gross == D("570.30")
     with pytest.raises(ValueError, match="佣金"):
-        Fill("1", "GLD", Side.BUY, 3, D("190.10"), D("-1"), NOW)
+        Fill("1", "GLD", Side.BUY, D(3), D("190.10"), D("-1"), NOW)
 
 
 def test_decimal_arithmetic_is_exact() -> None:
     # float 下 0.1 * 3 != 0.3；Decimal 金额必须精确
-    assert Fill("1", "SHY", Side.SELL, 3, D("0.1"), D("0"), NOW).gross == D("0.3")
+    assert Fill("1", "SHY", Side.SELL, D(3), D("0.1"), D("0"), NOW).gross == D("0.3")
+
+
+def test_position_salable_qty_and_format_qty() -> None:
+    p = Position("NVDA", D("0.00773"), D("129.45"), D("1.42"), salable_qty=D("0.00773"))
+    assert p.qty == D("0.00773")
+    assert p.salable_qty == D("0.00773")
+    with pytest.raises(ValueError, match="可卖数量"):
+        Position("NVDA", D("1.5"), D("100"), D("150"), salable_qty=D("1.6"))
+    assert format_qty(D("10.00000")) == "10"
+    assert format_qty(D("0.00005")) == "0.00005"
+    assert format_qty(D("1.2340")) == "1.234"
+    assert format_qty(D("0.00000")) == "0"
