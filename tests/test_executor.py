@@ -64,8 +64,14 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
                                avg_cost=D("550"), market_value=D("96000")))  # fmt: skip
         s.add(Signal(mode="paper", strategy=STRATEGY, signal_date=PREV, target_weights={"QQQ": 1.0},
                      data_as_of=PREV))  # fmt: skip
-    yield eng
-    eng.dispose()
+    try:
+        yield eng
+    finally:
+        with Session(eng) as s, s.begin():
+            s.query(Fill).delete()
+            s.query(Order).delete()
+            s.query(PositionSnapshot).delete()
+        eng.dispose()
 
 
 @pytest.fixture
