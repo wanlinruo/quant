@@ -34,7 +34,7 @@ class Meta(BaseModel):
 class Position(BaseModel):
     snapshot_date: date
     symbol: str
-    qty: int
+    qty: float
     avg_cost: float
     market_value: float
 
@@ -60,11 +60,11 @@ class OrderOut(BaseModel):
     symbol: str
     side: str
     order_type: str
-    qty: int
+    qty: float
     limit_price: float | None
     reference_price: float | None
     status: str
-    filled_qty: int
+    filled_qty: float
     avg_fill_price: float | None
     reason: str
 
@@ -73,7 +73,7 @@ class FillOut(BaseModel):
     filled_at: datetime
     symbol: str
     side: str
-    qty: int
+    qty: float
     price: float
     commission: float
 
@@ -335,7 +335,7 @@ class PerformanceOut(BaseModel):
 class HoldingRow(BaseModel):
     symbol: str
     sleeve: Sleeve | None
-    qty: int
+    qty: float
     avg_cost: float
     price: float | None
     change_pct: float | None
@@ -366,7 +366,7 @@ class PreviewRow(BaseModel):
     side: Literal["BUY", "SELL"]
     symbol: str
     sleeve: Sleeve | None
-    qty: int
+    qty: float
     weight_from: float
     weight_to: float
     reason: str
@@ -384,7 +384,7 @@ class ClosedTradeOut(BaseModel):
     symbol: str
     open_date: date
     close_date: date
-    qty: int
+    qty: float
     open_price: float
     close_price: float
     pnl: float
@@ -1187,7 +1187,7 @@ class IntradayQuoteOut(BaseModel):
 
 class IntradayPositionOut(BaseModel):
     symbol: str
-    qty: int
+    qty: float
     price: float | None
     quote_time: datetime | None = None
     stale: bool = False

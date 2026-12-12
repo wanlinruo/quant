@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -20,7 +21,7 @@ COLUMNS = ["symbol", "entry_day", "exit_day", "qty", "entry_price", "exit_price"
 @dataclass
 class _Lot:
     day: object
-    qty: int
+    qty: Decimal
     price: float
     fee_per_share: float
 
@@ -32,7 +33,7 @@ def round_trips(fills: Sequence[Fill]) -> pd.DataFrame:
     rows = []
     for f in sorted(fills, key=lambda x: x.filled_at):
         day = f.filled_at.astimezone(ET).date()
-        fee_ps = float(f.commission) / f.qty
+        fee_ps = float(f.commission) / float(f.qty)
         if f.side is Side.BUY:
             lots.setdefault(f.symbol, deque()).append(_Lot(day, f.qty, float(f.price), fee_ps))
             continue
@@ -41,10 +42,11 @@ def round_trips(fills: Sequence[Fill]) -> pd.DataFrame:
         while remaining > 0 and queue:
             lot = queue[0]
             q = min(remaining, lot.qty)
-            cost = lot.price * q
-            pnl = (float(f.price) - lot.price) * q - (lot.fee_per_share + fee_ps) * q
+            qf = float(q)
+            cost = lot.price * qf
+            pnl = (float(f.price) - lot.price) * qf - (lot.fee_per_share + fee_ps) * qf
             held = len(cal.trading_days(lot.day, day)) - 1  # type: ignore[arg-type]
-            rows.append([f.symbol, lot.day, day, q, lot.price, float(f.price), pnl,
+            rows.append([f.symbol, lot.day, day, qf, lot.price, float(f.price), pnl,
                          pnl / cost if cost else float("nan"), held])  # fmt: skip
             lot.qty -= q
             remaining -= q

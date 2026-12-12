@@ -25,7 +25,7 @@ def fill(day: date, sym: str, side: Side, qty: int, px: str, comm: str = "0") ->
         "o",
         sym,
         side,
-        qty,
+        Decimal(qty),
         Decimal(px),
         Decimal(comm),
         datetime(day.year, day.month, day.day, 14, 30, tzinfo=UTC),

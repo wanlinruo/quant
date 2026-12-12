@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -63,7 +64,7 @@ def _positions(
         out.note += "；交易或持仓对账尚未完成，暂不估算"
         return
     held = {
-        p.symbol: p.qty
+        p.symbol: Decimal(p.qty)
         for p in s.scalars(
             select(PositionSnapshot).where(
                 PositionSnapshot.mode == mode,
@@ -71,7 +72,7 @@ def _positions(
             )
         )
     }
-    traded: dict[str, list[tuple[int, float]]] = {}
+    traded: dict[str, list[tuple[Decimal, float]]] = {}
     for f in s.scalars(
         select(Fill).where(
             Fill.mode == mode,
@@ -80,11 +81,11 @@ def _positions(
         )
     ):
         sign = 1 if f.side.upper() == "BUY" else -1
-        traded.setdefault(f.symbol, []).append((sign * f.qty, float(f.price)))
+        traded.setdefault(f.symbol, []).append((sign * Decimal(f.qty), float(f.price)))
     for sym in sorted(held.keys() | traded.keys()):
         fills = traded.get(sym, [])
-        delta = sum(n for n, _ in fills)
-        qty = held.get(sym, 0) if snap_day == today else held.get(sym, 0) + delta
+        delta = sum((n for n, _ in fills), start=Decimal(0))
+        qty = held.get(sym, Decimal(0)) if snap_day == today else held.get(sym, Decimal(0)) + delta
         carried = qty - delta
         if qty < 0 or carried < 0:
             out.note += "；持仓与成交不一致，无法估算"
@@ -99,13 +100,14 @@ def _positions(
         elif stale:
             out.stale_symbols.append(sym)
         pnl = None
+        qty_f = float(qty)
         if q is not None and not stale and (q.prev_close is not None or carried == 0):
-            base = carried * (q.prev_close or 0.0) + sum(n * px for n, px in fills)
-            pnl = qty * q.price - base
+            base = float(carried) * (q.prev_close or 0.0) + sum(float(n) * px for n, px in fills)
+            pnl = qty_f * q.price - base
         out.positions.append(
             IntradayPositionOut(
                 symbol=sym,
-                qty=qty,
+                qty=qty_f,
                 price=q.price if q else None,
                 quote_time=q.quote_time if q else None,
                 stale=stale,

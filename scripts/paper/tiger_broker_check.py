@@ -24,7 +24,7 @@ q = b.get_quotes(["SPY"])["SPY"]
 print("quote SPY", q.last, "delayed", q.delayed, q.timestamp)
 price = (q.last * Decimal("0.5")).quantize(Decimal("0.01"), ROUND_FLOOR)
 cid = make_client_order_id(date.today(), "paper_check", "SPY", Side.BUY, int(time.time()) % 100000)
-oid = b.place_order(OrderRequest(cid, "SPY", Side.BUY, 1, limit_price=price))
+oid = b.place_order(OrderRequest(cid, "SPY", Side.BUY, Decimal(1), limit_price=price))
 time.sleep(2)
 st = b.get_order(oid)
 print("order", oid, st.state, st.limit_price, "client_order_id echoed:", st.client_order_id == cid)

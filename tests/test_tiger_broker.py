@@ -10,7 +10,14 @@ import pytest
 
 from quant.broker.tiger import BrokerError, TigerBroker
 from quant.core import safety
-from quant.core.models import OrderRequest, OrderState, OrderType, Side, make_client_order_id
+from quant.core.models import (
+    FractionalSupport,
+    OrderRequest,
+    OrderState,
+    OrderType,
+    Side,
+    make_client_order_id,
+)
 from quant.core.safety import OrderNotAllowedError
 
 PAPER = "2" * 17
@@ -106,8 +113,8 @@ def broker(mode: str = "paper", account: str = PAPER, **kw: Any) -> tuple[TigerB
 def req(limit: str | None = "500.12", side: Side = Side.BUY) -> OrderRequest:
     cid = make_client_order_id(date(2026, 10, 28), "etf_momentum", "SPY", side, 1)
     if limit is None:
-        return OrderRequest(cid, "SPY", side, 10, OrderType.MARKET)
-    return OrderRequest(cid, "SPY", side, 10, limit_price=D(limit))
+        return OrderRequest(cid, "SPY", side, D(10), OrderType.MARKET)
+    return OrderRequest(cid, "SPY", side, D(10), limit_price=D(limit))
 
 
 class TestSafety:
@@ -257,3 +264,151 @@ class TestAccountAndQuotes:
         q = b.get_quotes(["SPY"])["SPY"]
         assert not q.delayed
         assert q.reference_price(Side.BUY) == D("500.1")
+
+
+class TestFractionalTigerBroker:
+    def test_paper_forbids_allow_fractional_on_init(self) -> None:
+        with pytest.raises(OrderNotAllowedError, match="paper"):
+            broker("paper", PAPER, allow_fractional=True)
+
+    def test_live_disallows_fractional_when_flag_false(self) -> None:
+        b, _ = broker("live", LIVE, allow_fractional=False)
+        cid = make_client_order_id(date(2026, 10, 28), "combo", "NVDA", Side.BUY, 1)
+        with pytest.raises(ValueError, match="不允许提交碎股"):
+            b.place_order(OrderRequest(cid, "NVDA", Side.BUY, D("1.25"), limit_price=D("150.00")))
+
+    def test_live_encodes_fractional_and_keeps_integer_without_scale(self) -> None:
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        cid1 = make_client_order_id(date(2026, 10, 28), "combo", "NVDA", Side.BUY, 1)
+        b.place_order(OrderRequest(cid1, "NVDA", Side.BUY, D("1.2500"), limit_price=D("150.00")))
+        assert trade.placed[-1].quantity == 125
+        assert trade.placed[-1].quantity_scale == 2
+
+        cid2 = make_client_order_id(date(2026, 10, 28), "combo", "NVDA", Side.BUY, 2)
+        b.place_order(OrderRequest(cid2, "NVDA", Side.BUY, D("10.0000"), limit_price=D("150.00")))
+        assert trade.placed[-1].quantity == 10
+        assert trade.placed[-1].quantity_scale is None
+
+    def test_to_status_decodes_independent_scales_and_validates(self) -> None:
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.orders[200] = tiger_order(
+            id=200,
+            quantity=125,
+            quantity_scale=2,  # 1.25
+            filled=10000,
+            filled_scale=4,  # 1.0000（不同 scale）
+            status=status("PARTIALLY_FILLED"),
+        )
+        st = b.get_order("200")
+        assert st.qty == D("1.25")
+        assert st.filled_qty == D("1.0000")
+        assert st.remaining_qty == D("0.25")
+
+        # filled > qty 或非法 scale 报 BrokerError
+        trade.orders[201] = tiger_order(
+            id=201, quantity=100, quantity_scale=2, filled=150, filled_scale=2
+        )
+        with pytest.raises(BrokerError, match="回报数量异常"):
+            b.get_order("201")
+        trade.orders[202] = tiger_order(id=202, quantity=1, quantity_scale=6)
+        with pytest.raises(BrokerError, match="scale"):
+            b.get_order("202")
+        # 非整数 scale（如 1.9、True）禁止静默截断，必须抛 BrokerError
+        trade.orders[203] = tiger_order(id=203, quantity=100, quantity_scale=1.9)
+        with pytest.raises(BrokerError, match="整数"):
+            b.get_order("203")
+        trade.orders[204] = tiger_order(id=204, quantity=100, quantity_scale=True)
+        with pytest.raises(BrokerError, match="scale"):
+            b.get_order("204")
+
+    def test_positions_decode_scale_sdk_fallback_and_salable_qty(self) -> None:
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        # 情况 1：服务端返回 position_qty 和 salable_qty（均为实际股数，不乘 10^-scale）
+        trade.get_positions = lambda sec_type: [  # type: ignore[method-assign]
+            NS(
+                contract=NS(symbol="NVDA"),
+                quantity=773,
+                position_scale=5,
+                position_qty=0.00773,
+                salable_qty=0.00773,
+                average_cost=129.45,
+                market_value=1.4186,
+            ),
+            # 情况 2：SDK Position 缺省回退 position_qty == quantity（未缩放整数），按 scale 还原
+            NS(
+                contract=NS(symbol="AAPL"),
+                quantity=150,
+                position_scale=2,
+                position_qty=150,
+                salable_qty=None,
+                average_cost=220.0,
+                market_value=330.0,
+            ),
+        ]
+        pos = b.get_positions()
+        assert pos["NVDA"].qty == D("0.00773")
+        assert pos["NVDA"].salable_qty == D("0.00773")
+        assert pos["AAPL"].qty == D("1.50")
+        assert pos["AAPL"].salable_qty is None
+
+        # 情况 3：position_qty 与 quantity*10^-scale 真正冲突 → BrokerError
+        trade.get_positions = lambda sec_type: [  # type: ignore[method-assign]
+            NS(
+                contract=NS(symbol="NVDA"),
+                quantity=773,
+                position_scale=5,
+                position_qty=0.008,
+                average_cost=129.45,
+                market_value=1.4186,
+            )
+        ]
+        with pytest.raises(BrokerError, match="持仓数量不一致"):
+            b.get_positions()
+
+        # 情况 4：salable_qty > qty → BrokerError
+        trade.get_positions = lambda sec_type: [  # type: ignore[method-assign]
+            NS(
+                contract=NS(symbol="NVDA"),
+                quantity=773,
+                position_scale=5,
+                position_qty=0.00773,
+                salable_qty=0.01,
+                average_cost=129.45,
+                market_value=1.4186,
+            )
+        ]
+        with pytest.raises(BrokerError, match="可卖数量"):
+            b.get_positions()
+
+        # 情况 5：非整数 position_scale（如 1.9）→ BrokerError
+        trade.get_positions = lambda sec_type: [  # type: ignore[method-assign]
+            NS(
+                contract=NS(symbol="NVDA"),
+                quantity=100,
+                position_scale=1.9,
+                position_qty=1.0,
+                average_cost=100.0,
+                market_value=100.0,
+            )
+        ]
+        with pytest.raises(BrokerError, match="整数"):
+            b.get_positions()
+
+    def test_fractional_support_three_states_and_none_error(self) -> None:
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.get_contracts = lambda syms: [  # type: ignore[attr-defined]
+            NS(symbol="NVDA", support_fractional_share=True),
+            NS(symbol="BRK.A", support_fractional_share=False),
+            NS(symbol="XYZ", support_fractional_share=None),
+        ]
+        caps = b.fractional_support(["NVDA", "BRK.A", "XYZ", "MISSING"])
+        assert caps == {
+            "NVDA": FractionalSupport.SUPPORTED,
+            "BRK.A": FractionalSupport.UNSUPPORTED,
+            "XYZ": FractionalSupport.UNKNOWN,
+            "MISSING": FractionalSupport.UNKNOWN,
+        }
+
+        trade.get_contracts = lambda syms: None  # type: ignore[attr-defined]
+        with pytest.raises(BrokerError, match="None"):
+            b.fractional_support(["NVDA"])

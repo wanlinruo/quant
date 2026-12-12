@@ -213,7 +213,7 @@ def profile(
         earnings=earnings,
         holding_periods=[PeriodOut(start=a, end=b)
                          for a, b in an.holding_periods(held_by_day(snaps), symbol)],
-        trades=[FillOut(filled_at=f.filled_at, symbol=f.symbol, side=f.side, qty=f.qty,
+        trades=[FillOut(filled_at=f.filled_at, symbol=f.symbol, side=f.side, qty=float(f.qty),
                         price=float(f.price), commission=float(f.commission)) for f in fills],
     )  # fmt: skip
 

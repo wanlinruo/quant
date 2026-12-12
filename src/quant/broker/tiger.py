@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from quant.broker.base import Broker
 from quant.core.models import (
+    MAX_SHARE_SCALE,
     AccountSnapshot,
+    FractionalSupport,
     OrderRequest,
     OrderState,
     OrderStatus,
@@ -30,13 +32,22 @@ from quant.core.models import (
     Position,
     Quote,
     Side,
+    check_shares,
+    format_qty,
 )
-from quant.core.safety import check_order_allowed, is_paper_account, mask_account
+from quant.core.safety import (
+    OrderNotAllowedError,
+    check_order_allowed,
+    is_paper_account,
+    mask_account,
+)
 from quant.core.settings import Settings, TradingMode
 
 log = logging.getLogger(__name__)
 
 QuoteSource = Literal["delayed", "realtime"]
+_SCALE_FACTOR = 10**MAX_SHARE_SCALE
+_POS_TOL = Decimal("1e-7")
 
 # 券商状态 → 领域状态；PENDING_CANCEL 仍视为未完成
 _STATE = {
@@ -59,6 +70,76 @@ class BrokerError(RuntimeError):
 
 def _dec(x: Any) -> Decimal:
     return Decimal(str(x))
+
+
+def _encode_qty(qty: Decimal) -> tuple[int, int | None]:
+    """将精确 Decimal 股数编码为老虎 (total_quantity, total_quantity_scale)。
+
+    - 整股返回 (int(qty), None)，不传 total_quantity_scale，与既有协议完全一致。
+    - 碎股以定点整数 10^5 放大后去尾零，不依赖全局 Decimal context。
+    """
+    q = check_shares("qty", qty, positive=True)
+    if q == q.to_integral_value():
+        return int(q), None
+    units = int(q * _SCALE_FACTOR)
+    scale = MAX_SHARE_SCALE
+    while scale > 0 and units % 10 == 0:
+        units //= 10
+        scale -= 1
+    if units <= 0 or not 1 <= scale <= MAX_SHARE_SCALE:
+        raise ValueError(f"非法碎股编码：{qty}")
+    if Decimal(units) * (Decimal(10) ** -scale) != q:
+        raise ValueError(f"碎股编码不精确：{qty} -> ({units}, {scale})")
+    return units, scale
+
+
+def _parse_scale(scale: Any, field: str) -> int:
+    """严格解析老虎 scale 字段：仅接受整数（拒绝 bool、1.9 等截断），范围 0..MAX_SHARE_SCALE。"""
+    if scale in (None, ""):
+        return 0
+    if isinstance(scale, bool):
+        raise BrokerError(f"老虎 {field} scale 非法：{scale!r}")
+    if isinstance(scale, int):
+        s = scale
+    else:
+        try:
+            d = Decimal(str(scale))
+        except InvalidOperation as e:
+            raise BrokerError(f"老虎 {field} scale 非法：{scale!r}") from e
+        if not d.is_finite() or d != d.to_integral_value():
+            raise BrokerError(f"老虎 {field} scale 必须为整数：{scale!r}")
+        s = int(d)
+    if not 0 <= s <= MAX_SHARE_SCALE:
+        raise BrokerError(f"老虎 {field} scale 超出支持范围（0..{MAX_SHARE_SCALE}）：{s}")
+    return s
+
+
+def _decode_scaled(raw: Any, scale: Any, field: str) -> Decimal:
+    """按老虎 (整数值, scale) 独立解码为精确 Decimal，校验 0 <= scale <= MAX_SHARE_SCALE。"""
+    if raw in (None, ""):
+        return Decimal(0)
+    s = _parse_scale(scale, field)
+    try:
+        base = Decimal(str(raw))
+    except InvalidOperation as e:
+        raise BrokerError(f"老虎 {field} 数量非法：{raw!r}") from e
+    val = base if s == 0 else base * (Decimal(10) ** -s)
+    try:
+        return check_shares(field, val)
+    except (TypeError, ValueError) as e:
+        raise BrokerError(f"老虎 {field} 解码非法（raw={raw!r}, scale={scale!r}）：{e}") from e
+
+
+def _decode_direct_qty(raw: Any, field: str) -> Decimal:
+    """解码已是实际股数的字段（如 position_qty、salable_qty，不乘 10^-scale）。"""
+    try:
+        val = Decimal(str(raw))
+    except InvalidOperation as e:
+        raise BrokerError(f"老虎 {field} 数量非法：{raw!r}") from e
+    try:
+        return check_shares(field, val)
+    except (TypeError, ValueError) as e:
+        raise BrokerError(f"老虎 {field} 非法（{raw!r}）：{e}") from e
 
 
 def _ms_to_dt(ms: Any) -> datetime:
@@ -90,20 +171,26 @@ class TigerBroker(Broker):
         trade_client: Any,
         quote_client: Any,
         quote_source: QuoteSource = "delayed",
+        *,
+        allow_fractional: bool = False,
     ) -> None:
         # 构造时就检查一次：模式与账户类型不匹配直接拒绝
         check_order_allowed(trading_mode, "tiger", account)
+        if trading_mode == "paper" and allow_fractional:
+            raise OrderNotAllowedError("TRADING_MODE=paper 模拟账户不支持碎股")
         self._mode = trading_mode
         self._account = account
         self._trade = trade_client
         self._quote = quote_client
         self._quote_source = quote_source
+        self._allow_fractional = allow_fractional
         log.info(
-            "TigerBroker 就绪：mode=%s account=%s（%s）quotes=%s",
+            "TigerBroker 就绪：mode=%s account=%s（%s）quotes=%s fractional=%s",
             trading_mode,
             mask_account(account),
             "模拟" if is_paper_account(account) else "实盘",
             quote_source,
+            allow_fractional,
         )
 
     @classmethod
@@ -111,7 +198,14 @@ class TigerBroker(Broker):
         cls, settings: Settings, quote_source: QuoteSource = "delayed"
     ) -> TigerBroker:
         trade, quote, account = make_clients(settings)
-        return cls(settings.trading_mode, account, trade, quote, quote_source)
+        return cls(
+            settings.trading_mode,
+            account,
+            trade,
+            quote,
+            quote_source,
+            allow_fractional=settings.executor.allow_fractional,
+        )
 
     @property
     def masked_account(self) -> str:
@@ -143,19 +237,71 @@ class TigerBroker(Broker):
         raw = self._call("查询持仓", self._trade.get_positions, sec_type=SecurityType.STK) or []
         out: dict[str, Position] = {}
         for p in raw:
-            qty = int(p.position_qty if p.position_qty is not None else p.quantity)
+            symbol = p.contract.symbol
+            raw_qty = getattr(p, "quantity", None)
+            pos_qty = getattr(p, "position_qty", None)
+            scale = _parse_scale(getattr(p, "position_scale", None), f"持仓 {symbol}")
+
+            if scale != 0:
+                if raw_qty is None:
+                    raise BrokerError(f"{symbol} 持仓缺少 quantity（position_scale={scale}）")
+                if Decimal(str(raw_qty)) < 0:
+                    raise BrokerError(f"{symbol} 出现空头持仓 {raw_qty}，本系统不做空，请人工检查")
+                qty = _decode_scaled(raw_qty, scale, f"持仓 {symbol}")
+                # SDK Position.__init__ 中 position_qty 默认回退为 quantity；仅当两者不同才交叉校验
+                if pos_qty is not None and Decimal(str(pos_qty)) != Decimal(str(raw_qty)):
+                    direct = _decode_direct_qty(pos_qty, f"持仓 position_qty {symbol}")
+                    if abs(direct - qty) > _POS_TOL:
+                        raise BrokerError(
+                            f"{symbol} 持仓数量不一致：position_qty={direct} vs "
+                            f"quantity*10^-scale={qty}"
+                        )
+            else:
+                chosen = pos_qty if pos_qty is not None else raw_qty
+                if chosen is None:
+                    raise BrokerError(f"{symbol} 持仓缺少数量字段")
+                if Decimal(str(chosen)) < 0:
+                    raise BrokerError(f"{symbol} 出现空头持仓 {chosen}，本系统不做空，请人工检查")
+                qty = _decode_direct_qty(chosen, f"持仓 {symbol}")
+
             if qty == 0:
                 continue
-            if qty < 0:
-                raise BrokerError(
-                    f"{p.contract.symbol} 出现空头持仓 {qty}，本系统不做空，请人工检查"
-                )
-            out[p.contract.symbol] = Position(
-                symbol=p.contract.symbol,
+
+            raw_salable = getattr(p, "salable_qty", None)
+            salable: Decimal | None = None
+            if raw_salable is not None:
+                salable = _decode_direct_qty(raw_salable, f"可卖数量 {symbol}")
+                if salable > qty:
+                    raise BrokerError(
+                        f"{symbol} 可卖数量 {format_qty(salable)} 超过持仓 {format_qty(qty)}"
+                    )
+
+            out[symbol] = Position(
+                symbol=symbol,
                 qty=qty,
                 avg_cost=_dec(p.average_cost),
                 market_value=_dec(p.market_value),
+                salable_qty=salable,
             )
+        return out
+
+    def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
+        if not symbols:
+            return {}
+        contracts = self._call("查询合约碎股能力", self._trade.get_contracts, symbols)
+        if contracts is None:
+            raise BrokerError("老虎查询合约返回 None，无法确认碎股支持能力")
+        by_sym = {getattr(c, "symbol", None): c for c in contracts}
+        out: dict[str, FractionalSupport] = {}
+        for s in symbols:
+            c = by_sym.get(s)
+            flag = getattr(c, "support_fractional_share", None) if c is not None else None
+            if flag is True:
+                out[s] = FractionalSupport.SUPPORTED
+            elif flag is False:
+                out[s] = FractionalSupport.UNSUPPORTED
+            else:
+                out[s] = FractionalSupport.UNKNOWN
         return out
 
     # ---- 报价 ----
@@ -196,6 +342,12 @@ class TigerBroker(Broker):
 
         # 每次下单前再次检查交易模式与账户类型
         check_order_allowed(self._mode, "tiger", self._account)
+        scaled_qty, qty_scale = _encode_qty(req.qty)
+        if qty_scale is not None and (not self._allow_fractional or self._mode == "paper"):
+            raise ValueError(
+                f"当前配置不允许提交碎股订单（mode={self._mode}, "
+                f"allow_fractional={self._allow_fractional}）：{format_qty(req.qty)} 股"
+            )
         contract = stock_contract(symbol=req.symbol, currency="USD")
         action = "BUY" if req.side is Side.BUY else "SELL"
         if req.order_type is OrderType.LIMIT:
@@ -206,7 +358,7 @@ class TigerBroker(Broker):
                 account=self._account,
                 contract=contract,
                 action=action,
-                quantity=req.qty,
+                quantity=scaled_qty,
                 limit_price=float(req.limit_price),
                 time_in_force="DAY",
             )
@@ -215,9 +367,11 @@ class TigerBroker(Broker):
                 account=self._account,
                 contract=contract,
                 action=action,
-                quantity=req.qty,
+                quantity=scaled_qty,
                 time_in_force="DAY",
             )
+        if qty_scale is not None:
+            order.quantity_scale = qty_scale
         order.outside_rth = False  # 只在常规时段成交
         order.user_mark = req.client_order_id
         order_id = self._call("下单", self._trade.place_order, order)
@@ -228,7 +382,7 @@ class TigerBroker(Broker):
             order_id,
             req.client_order_id,
             action,
-            req.qty,
+            format_qty(req.qty),
             req.symbol,
             req.limit_price if req.limit_price is not None else "MKT",
             self.masked_account,
@@ -244,8 +398,14 @@ class TigerBroker(Broker):
         state = _STATE.get(name)
         if state is None:
             raise BrokerError(f"未知订单状态 {name}（订单 {o.id}）")
-        qty = int(o.quantity)
-        filled = int(o.filled or 0)
+        qty = _decode_scaled(
+            o.quantity, getattr(o, "quantity_scale", None), f"订单 {o.id} quantity"
+        )
+        filled = _decode_scaled(o.filled, getattr(o, "filled_scale", None), f"订单 {o.id} filled")
+        if qty <= 0 or filled > qty:
+            raise BrokerError(
+                f"订单 {o.id} 回报数量异常：qty={format_qty(qty)} filled={format_qty(filled)}"
+            )
         avg = _dec(o.avg_fill_price) if o.avg_fill_price else None
         limit = _dec(o.limit_price) if o.limit_price else None
         updated = getattr(o, "update_time", None) or o.trade_time or o.order_time

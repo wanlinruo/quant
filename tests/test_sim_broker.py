@@ -32,8 +32,8 @@ def req(
 ) -> OrderRequest:
     cid = make_client_order_id(day, "test", sym, side, attempt)
     if limit is None:
-        return OrderRequest(cid, sym, side, qty, OrderType.MARKET)
-    return OrderRequest(cid, sym, side, qty, limit_price=D(limit))
+        return OrderRequest(cid, sym, side, D(qty), OrderType.MARKET)
+    return OrderRequest(cid, sym, side, D(qty), limit_price=D(limit))
 
 
 def broker(cash: str = "10000") -> SimBroker:
@@ -257,7 +257,7 @@ class TestSessionSteps:
         qty = int(cash / D("100.06"))
         b.place_order(req("TLT", Side.BUY, qty, day=D2))
         buys = b.match_open()
-        assert [(f.symbol, f.qty, f.price) for f in buys] == [("TLT", qty, D("100.0500"))]
+        assert [(f.symbol, f.qty, f.price) for f in buys] == [("TLT", D(qty), D("100.0500"))]
         assert buys[0].filled_at.date() == D2
         b.close_session()
         assert b.get_account().cash >= 0
@@ -268,3 +268,41 @@ class TestSessionSteps:
             b.match_open()
         with pytest.raises(RuntimeError):
             b.close_session()
+
+
+class TestFractionalSimBroker:
+    def test_cost_model_decimal_qty_independent_caps_and_rounding(self) -> None:
+        # 佣金与平台费两项各自独立按 notional * max_fee_pct 封顶，最后按美分 ROUND_HALF_UP
+        costs = CostModel(
+            commission_per_share=D("0.5"),
+            min_commission=D("1"),
+            platform_per_share=D("0.5"),
+            platform_min=D("1"),
+            max_fee_pct=D("0.005"),
+        )
+        # notional = 100 → 单项 cap = 0.50，两项各自封顶 0.50 → 合计 1.00（大于单次 0.50）
+        assert costs.commission(D("0.25"), D("100")) == D("1.00")
+        # 美分 ROUND_HALF_UP：notional = 33 → 单项 cap = 0.165，两项合计 0.33；
+        # notional = 1 → 单项 cap = 0.005，两项合计 0.01
+        assert costs.commission(D("0.001"), D("1")) == D("0.01")
+        with pytest.raises(TypeError):
+            costs.commission(0.5, D("100"))  # type: ignore[arg-type]
+
+    def test_sim_broker_fractional_buy_and_sell(self) -> None:
+        b_int = SimBroker(D("1000"), CostModel(D("0.005"), D("1")), D1)
+        with pytest.raises(ValueError, match="未开启碎股"):
+            b_int.place_order(
+                OrderRequest("2026-10-28-s-SPY-BUY-1", "SPY", Side.BUY, D("1.5"), OrderType.MARKET)
+            )
+        b = SimBroker(D("1000"), CostModel(D("0.005"), D("1")), D1, allow_fractional=True)
+        b.place_order(
+            OrderRequest("2026-10-28-s-SPY-BUY-1", "SPY", Side.BUY, D("1.2345"), OrderType.MARKET)
+        )
+        fills = b.on_bar(D1, {"SPY": bar("SPY", D1, "500")})
+        assert fills[0].qty == D("1.2345")
+        assert b.get_positions()["SPY"].qty == D("1.2345")
+        b.place_order(
+            OrderRequest("2026-10-29-s-SPY-SELL-1", "SPY", Side.SELL, D("1.2345"), OrderType.MARKET)
+        )
+        b.on_bar(D2, {"SPY": bar("SPY", D2, "510")})
+        assert b.get_positions() == {}

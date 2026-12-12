@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from quant.core.calendar import get_calendar
+from quant.core.models import format_qty
 from quant.core.settings import ConfigError, Settings, load_settings
 from quant.data.pipeline import DataValidationError
 from quant.data.providers.base import DataProvider, DataUnavailableError
@@ -331,7 +332,7 @@ def baseline(args: argparse.Namespace, settings: Settings, out: Any = None) -> i
             ).delete()
         account, positions = broker.get_account(), broker.get_positions()
         record_snapshot(s, settings.trading_mode, day, account, positions)
-    held = ", ".join(f"{p.symbol} {p.qty}" for p in positions.values()) or "无持仓"
+    held = ", ".join(f"{p.symbol} {format_qty(p.qty)}" for p in positions.values()) or "无持仓"
     print(f"已记录 {day} 基准（账户 {broker.masked_account}）：{held}", file=out)
     engine.dispose()
     return 0

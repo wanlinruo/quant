@@ -45,6 +45,7 @@ NAMING_CONVENTION = {
 MODES = ("sim", "paper", "live")
 Money = Numeric(20, 6)
 Price = Numeric(18, 6)
+Qty = Numeric(20, 6)
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -134,12 +135,12 @@ class Order(Base):
     symbol: Mapped[str] = mapped_column(String(16))
     side: Mapped[str] = mapped_column(String(4))
     order_type: Mapped[str] = mapped_column(String(8))
-    qty: Mapped[int] = mapped_column(Integer)
+    qty: Mapped[Decimal] = mapped_column(Qty)
     limit_price: Mapped[Decimal | None] = mapped_column(Price)
     # 下单时的参考价（模拟盘阶段为延迟行情），用于评估执行偏差（issue #3 方案 3）
     reference_price: Mapped[Decimal | None] = mapped_column(Price)
     status: Mapped[str] = mapped_column(String(20))
-    filled_qty: Mapped[int] = mapped_column(Integer, server_default="0")
+    filled_qty: Mapped[Decimal] = mapped_column(Qty, server_default="0")
     avg_fill_price: Mapped[Decimal | None] = mapped_column(Price)
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _created_at()
@@ -166,7 +167,7 @@ class Fill(Base):
     mode: Mapped[str] = mapped_column(String(8))
     symbol: Mapped[str] = mapped_column(String(16))
     side: Mapped[str] = mapped_column(String(4))
-    qty: Mapped[int] = mapped_column(Integer)
+    qty: Mapped[Decimal] = mapped_column(Qty)
     price: Mapped[Decimal] = mapped_column(Price)
     commission: Mapped[Decimal] = mapped_column(Money)
     filled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -186,7 +187,7 @@ class PositionSnapshot(Base):
     snapshot_date: Mapped[date] = mapped_column(Date)
     mode: Mapped[str] = mapped_column(String(8))
     symbol: Mapped[str] = mapped_column(String(16))
-    qty: Mapped[int] = mapped_column(Integer)
+    qty: Mapped[Decimal] = mapped_column(Qty)
     avg_cost: Mapped[Decimal] = mapped_column(Price)
     market_value: Mapped[Decimal] = mapped_column(Money)
 

@@ -7,7 +7,7 @@ import { Cell, Grid } from "../../components/Grid";
 import { Tabs } from "../../components/Tabs";
 import { useApi } from "../../hooks/useApi";
 import { SLEEVE_TEXT } from "../../lib/backtestStatus";
-import { num, pct, signedPct } from "../../lib/format";
+import { num, pct, qty, signedPct } from "../../lib/format";
 
 type PnlFilter = "all" | "win" | "loss";
 
@@ -99,7 +99,7 @@ export function TradesTab({ runId, selected, onSelect }: { runId: number; select
                                           <span className="muted">加减仓：</span>
                                           {t.adjustments.map((x) => (
                                             <span key={String(x.date)}>
-                                              {String(x.date)} <b className={Number(x.qty) >= 0 ? "up" : "down"}>{Number(x.qty) >= 0 ? "+" : ""}{num(Number(x.qty), 0)} 股</b>
+                                              {String(x.date)} <b className={Number(x.qty) >= 0 ? "up" : "down"}>{Number(x.qty) >= 0 ? "+" : ""}{qty(Number(x.qty))} 股</b>
                                             </span>
                                           ))}
                                         </span>

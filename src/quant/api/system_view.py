@@ -32,6 +32,7 @@ from quant.api.schemas import (
 )
 from quant.api.system_resources import resources
 from quant.core.calendar import TradingCalendar
+from quant.core.models import format_qty
 from quant.core.settings import Settings
 from quant.data.events import load_fomc_dates
 from quant.data.market_store import (
@@ -316,10 +317,11 @@ def _risk(s: Session, mode: str, settings: Settings, today: date) -> list[SysRis
     mv = [float(p.market_value) for p in pos]
     start = datetime.combine(today, time(0), ET)
     fills = s.scalars(select(Fill).where(Fill.mode == mode, Fill.filled_at >= start)).all()
-    traded = sum(float(f.price) * f.qty for f in fills)
+    traded = sum(float(f.price) * float(f.qty) for f in fills)
     orders = s.scalars(select(Order).where(Order.mode == mode, Order.created_at >= start)).all()
     biggest = max(
-        (float(o.limit_price or o.reference_price or 0) * o.qty for o in orders), default=None
+        (float(o.limit_price or o.reference_price or 0) * float(o.qty) for o in orders),
+        default=None,
     )
     since = datetime.combine(today - timedelta(days=30), time(0), ET)
     rejected = len(
@@ -423,7 +425,10 @@ def _events(s: Session, mode: str, now: datetime) -> list[SysEventOut]:
             SysEventOut(
                 time=o.created_at,
                 level="warn",
-                text=f"订单被拒：{o.symbol} {o.side} {o.qty} 股（{o.reason or '无原因'}）",
+                text=(
+                    f"订单被拒：{o.symbol} {o.side} {format_qty(o.qty)} 股"
+                    f"（{o.reason or '无原因'}）"
+                ),
             )
         )
     return sorted(out, key=lambda e: e.time, reverse=True)[:30]
