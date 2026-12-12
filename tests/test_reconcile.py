@@ -32,7 +32,7 @@ def test_compare() -> None:
     assert compare({"SPY": 10}, {"SPY": 10}) == []
     diffs = compare({"SPY": 10, "TLT": 5}, {"SPY": 9, "GLD": 1})
     assert [(m.symbol, m.expected, m.actual) for m in diffs] == [
-        ("GLD", 0, 1), ("SPY", 10, 9), ("TLT", 5, 0),
+        ("GLD", D(0), D(1)), ("SPY", D(10), D(9)), ("TLT", D(5), D(0)),
     ]  # fmt: skip
 
 
@@ -42,7 +42,7 @@ class FakeBroker(SimBroker):
         self._fake = positions
 
     def get_positions(self) -> dict[str, Position]:
-        return {s: Position(s, q, D("1"), D(q)) for s, q in self._fake.items()}
+        return {s: Position(s, D(q), D("1"), D(q)) for s, q in self._fake.items()}
 
 
 @pytest.fixture
@@ -113,10 +113,20 @@ def test_mismatch_halts_trading(engine: Engine) -> None:
 @needs_db
 def test_record_snapshot_idempotent(engine: Engine) -> None:
     acct = AccountSnapshot(D("100"), D("1100"), D("100"), datetime.now(UTC))
-    pos = {"SPY": Position("SPY", 2, D("500"), D("1000"))}
+    pos = {"SPY": Position("SPY", D(2), D("500"), D("1000"))}
     for _ in range(2):
         with Session(engine) as s, s.begin():
             record_snapshot(s, "paper", date(2026, 10, 28), acct, pos)
     with Session(engine) as s:
         assert expected_positions(s, "paper") == {"SPY": 2}
         assert s.query(PositionSnapshot).count() == 1
+
+
+def test_compare_fractional_exact_and_diff_format() -> None:
+    from quant.engine.reconcile import compare
+
+    assert compare({"NVDA": D("0.00773")}, {"NVDA": D("0.007730")}) == []
+    mismatches = compare({"NVDA": D("1.2345")}, {"NVDA": D("1.23456")})
+    assert len(mismatches) == 1
+    text = str(mismatches[0])
+    assert "1.2345" in text and "1.23456" in text and "+0.00006" in text

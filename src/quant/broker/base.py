@@ -9,7 +9,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from quant.core.models import AccountSnapshot, OrderRequest, OrderStatus, Position, Quote
+from quant.core.models import (
+    AccountSnapshot,
+    FractionalSupport,
+    OrderRequest,
+    OrderStatus,
+    Position,
+    Quote,
+)
 
 
 class Broker(ABC):
@@ -39,3 +46,7 @@ class Broker(ABC):
     @abstractmethod
     def get_open_orders(self) -> list[OrderStatus]:
         """未到终态的订单。"""
+
+    def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
+        """返回各标的碎股支持三态；默认保守返回 UNSUPPORTED。"""
+        return {s: FractionalSupport.UNSUPPORTED for s in symbols}

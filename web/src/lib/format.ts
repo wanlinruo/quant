@@ -14,6 +14,12 @@ export function num(v: number | null | undefined, digits = 2): string {
   return v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+export function qty(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "-";
+  if (Number.isInteger(v)) return num(v, 0);
+  return v.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 5 });
+}
+
 export function money(v: number | null | undefined): string {
   if (v === null || v === undefined) return "-";
   return `$${num(v, 2)}`;

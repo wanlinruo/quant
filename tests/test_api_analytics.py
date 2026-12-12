@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -193,7 +194,7 @@ def test_atr_and_rsi() -> None:
 
 # ---- 调仓预览与执行器规则一致（#65 最终审查 Important 1）----
 
-PREVIEW_ARGS = {
+PREVIEW_ARGS: dict[str, Any] = {
     "net_liquidation": 100000.0,
     "cash_buffer": 0.02,
     "min_weight_diff": 0.04,
@@ -223,3 +224,54 @@ def test_preview_skips_drift_using_effective_weight() -> None:
 def test_preview_skips_tiny_trade() -> None:
     rows = a.preview_orders({}, {"TINY": 0.0005}, {"TINY": 50.0}, **PREVIEW_ARGS)
     assert rows == []
+
+
+def test_closed_trades_fractional_fifo_exact() -> None:
+    from types import SimpleNamespace as NS
+
+    fills = [
+        NS(
+            symbol="NVDA",
+            side="BUY",
+            qty=Decimal("0.3"),
+            price=Decimal("100"),
+            filled_at=datetime(2026, 1, 2, 10, tzinfo=UTC),
+        ),
+        NS(
+            symbol="NVDA",
+            side="SELL",
+            qty=Decimal("0.1"),
+            price=Decimal("110"),
+            filled_at=datetime(2026, 1, 3, 10, tzinfo=UTC),
+        ),
+        NS(
+            symbol="NVDA",
+            side="SELL",
+            qty=Decimal("0.2"),
+            price=Decimal("120"),
+            filled_at=datetime(2026, 1, 4, 10, tzinfo=UTC),
+        ),
+    ]
+    trades = a.closed_trades(fills)
+    assert len(trades) == 2
+    assert trades[0].qty == pytest.approx(0.1)
+    assert trades[1].qty == pytest.approx(0.2)
+    assert trades[0].pnl == pytest.approx(1.0)
+    assert trades[1].pnl == pytest.approx(4.0)
+
+
+def test_preview_orders_fractional_scale() -> None:
+    rows = a.preview_orders(
+        {"NVDA": Decimal("1.23456")},
+        {"NVDA": 0.0, "AAPL": 0.5},
+        {"NVDA": 150.0, "AAPL": 200.0},
+        net_liquidation=1000.0,
+        cash_buffer=0.02,
+        min_weight_diff=0.02,
+        min_trade_usd=50.0,
+        qty_scale=4,
+    )
+    by_sym = {r.symbol: r for r in rows}
+    assert by_sym["NVDA"].side == "SELL" and by_sym["NVDA"].qty == pytest.approx(1.23456)
+    # floor_4(1000 * 0.98 * 0.5 / 200) = 2.45
+    assert by_sym["AAPL"].side == "BUY" and by_sym["AAPL"].qty == pytest.approx(2.45)

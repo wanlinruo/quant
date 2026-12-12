@@ -25,7 +25,7 @@ import { StatCard } from "../components/StatCard";
 import { Tabs } from "../components/Tabs";
 import { LineChart } from "../charts/LineChart";
 import { useApi } from "../hooks/useApi";
-import { money, num, pct, signedMoney, signedPct } from "../lib/format";
+import { money, num, pct, qty, signedMoney, signedPct } from "../lib/format";
 import { formatDateTimeET } from "../lib/time";
 import { useShell } from "../shell";
 
@@ -270,7 +270,7 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
             columns={[
               { key: "symbol", label: "代码", render: (r) => <Link to={{ pathname: `/stock/${r.symbol}`, search: `?account=${account}` }}>{r.symbol}</Link> },
               { key: "sleeve", label: "所属仓", render: (r) => sleeveText(r.sleeve) },
-              { key: "qty", label: "数量", align: "right", render: (r) => num(r.qty, 0) },
+              { key: "qty", label: "数量", align: "right", render: (r) => qty(r.qty) },
               { key: "avg_cost", label: "成本", align: "right", render: (r) => num(r.avg_cost) },
               { key: "price", label: "快照价", align: "right", render: (r) => (r.price == null ? "—" : num(r.price)) },
               { key: "intraday_price", label: "盘中价 · 报价时间 ET", align: "right", render: (r) => {
@@ -404,7 +404,7 @@ function PreviewPanel({ preview, live }: { preview: ReturnType<typeof useApi<Reb
                 { key: "side", label: "方向", render: (r) => <span className={`pill ${r.side === "BUY" ? "ok" : "err"}`}>{r.side === "BUY" ? "买入" : "卖出"}</span> },
                 { key: "symbol", label: "代码" },
                 { key: "sleeve", label: "子仓", render: (r) => sleeveText(r.sleeve) },
-                { key: "qty", label: "股数", align: "right", render: (r) => (r.qty == null ? "—" : num(r.qty, 0)) },
+                { key: "qty", label: "股数", align: "right", render: (r) => (r.qty == null ? "—" : qty(r.qty)) },
                 { key: "w", label: "权重变化", align: "right", render: (r) => `${pct(r.weight_from, 1)} → ${pct(r.weight_to, 1)}` },
                 { key: "reason", label: "原因" },
               ]}
@@ -444,7 +444,7 @@ function TradesPanel({ base, live }: { base: string; live: boolean }) {
                 { key: "created_at", label: "时间 (ET)", render: (r) => formatDateTimeET(r.created_at) },
                 { key: "symbol", label: "代码" },
                 { key: "side", label: "方向", render: (r) => <span className={`pill ${r.side === "BUY" ? "ok" : "err"}`}>{r.side === "BUY" ? "买入" : "卖出"}</span> },
-                { key: "qty", label: "数量", align: "right" },
+                { key: "qty", label: "数量", align: "right", render: (r) => qty(r.qty) },
                 { key: "status", label: "状态" },
                 { key: "avg_fill_price", label: "成交均价", align: "right", render: (r) => num(r.avg_fill_price) },
                 { key: "reason", label: "原因" },
@@ -464,7 +464,7 @@ function TradesPanel({ base, live }: { base: string; live: boolean }) {
                 { key: "filled_at", label: "时间 (ET)", render: (r) => formatDateTimeET(r.filled_at) },
                 { key: "symbol", label: "代码" },
                 { key: "side", label: "方向", render: (r) => (r.side === "BUY" ? "买入" : "卖出") },
-                { key: "qty", label: "数量", align: "right" },
+                { key: "qty", label: "数量", align: "right", render: (r) => qty(r.qty) },
                 { key: "price", label: "价格", align: "right", render: (r) => num(r.price) },
                 { key: "commission", label: "佣金", align: "right", render: (r) => num(r.commission) },
               ]}
@@ -489,7 +489,7 @@ function TradesPanel({ base, live }: { base: string; live: boolean }) {
                   { key: "open_date", label: "开仓" },
                   { key: "close_date", label: "平仓" },
                   { key: "days", label: "天数", align: "right" },
-                  { key: "qty", label: "数量", align: "right" },
+                  { key: "qty", label: "数量", align: "right", render: (r) => qty(r.qty) },
                   { key: "ret", label: "收益", align: "right", render: (r) => <span className={tone(r.ret)}>{signedPct(r.ret)}</span> },
                   { key: "pnl", label: "盈亏", align: "right", render: (r) => <span className={tone(r.pnl)}>{signedMoney(r.pnl)}</span> },
                 ]}

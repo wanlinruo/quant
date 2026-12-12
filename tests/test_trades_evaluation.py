@@ -17,7 +17,7 @@ D = Decimal
 
 def fill(day: date, side: Side, qty: int, price: str, fee: str = "1") -> Fill:
     at = datetime(day.year, day.month, day.day, 14, 30, tzinfo=UTC)
-    return Fill("x", "AAA", side, qty, D(price), D(fee), at)
+    return Fill("x", "AAA", side, D(qty), D(price), D(fee), at)
 
 
 def test_round_trips_fifo() -> None:

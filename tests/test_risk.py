@@ -33,7 +33,7 @@ LIMITS = RiskLimits(
 
 def order(sym: str, side: Side, qty: int, px: str) -> OrderRequest:
     cid = make_client_order_id(DAY, "etf_momentum", sym, side, 1)
-    return OrderRequest(cid, sym, side, qty, OrderType.LIMIT, D(px))
+    return OrderRequest(cid, sym, side, D(qty), OrderType.LIMIT, D(px))
 
 
 def rules(violations: list) -> list[str]:  # type: ignore[type-arg]
@@ -120,7 +120,7 @@ def test_orders_turnover() -> None:
 
 def test_orders_market_order_rejected() -> None:
     cid = make_client_order_id(DAY, "etf_momentum", "SPY", Side.BUY, 1)
-    mkt = OrderRequest(cid, "SPY", Side.BUY, 1, OrderType.MARKET)
+    mkt = OrderRequest(cid, "SPY", Side.BUY, D(1), OrderType.MARKET)
     assert _check([mkt]) == ["order_usd"]
 
 

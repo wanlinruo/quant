@@ -367,12 +367,14 @@ def holdings(s: Session, mode: Mode, stores: Stores, events: EventCalendar) -> l
         state, note = _state(sleeve, close, det, r.symbol)
         out.append(
             HoldingRow(
-                symbol=r.symbol, sleeve=sleeve, qty=r.qty, avg_cost=float(r.avg_cost),
+                symbol=r.symbol, sleeve=sleeve, qty=float(r.qty), avg_cost=float(r.avg_cost),
                 price=price,
                 change_pct=price / prev - 1 if price is not None and prev else None,
                 market_value=float(r.market_value), weight=w, target_weight=tw,
                 deviation=w - tw if w is not None else None,
-                unrealized_pnl=(price - float(r.avg_cost)) * r.qty if price is not None else None,
+                unrealized_pnl=(
+                    (price - float(r.avg_cost)) * float(r.qty) if price is not None else None
+                ),
                 state=state, state_note=note,
                 next_earnings=events.next_earnings(r.symbol, as_of),
                 holding_days=an.holding_days(by_day, r.symbol),
@@ -390,7 +392,7 @@ def contributions(s: Session, mode: Mode, stores: Stores, period: str) -> list[C
         return []
     qty = (
         pd.DataFrame(
-            [(pd.Timestamp(r.snapshot_date), r.symbol, r.qty) for r in snaps],
+            [(pd.Timestamp(r.snapshot_date), r.symbol, float(r.qty)) for r in snaps],
             columns=["date", "symbol", "qty"],
         )
         .pivot_table(index="date", columns="symbol", values="qty", aggfunc="sum")
@@ -482,6 +484,7 @@ def rebalance_preview(
         net_liquidation=netliq, cash_buffer=ex.cash_buffer,
         min_weight_diff=_min_diff(sig.strategy, ex.min_weight_diff),
         min_trade_usd=ex.min_trade_usd,
+        qty_scale=ex.fractional_scale if ex.allow_fractional else 0,
     )  # fmt: skip
     rows = [
         PreviewRow(

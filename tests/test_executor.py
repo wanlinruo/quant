@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from fakes import T0, Clock, FakeBroker, Notes
 from quant.core.models import (
+    FractionalSupport,
     OrderRequest,
     Side,
     make_client_order_id,
@@ -101,7 +102,7 @@ def test_rotation_sell_then_buy(engine: Engine, broker: FakeBroker, clock: Clock
     report = make(engine, broker, clock, notes).run(DAY)
     assert report.status == "done"
     assert [(o.side, o.symbol, o.qty) for o in broker.placed] == [
-        (Side.SELL, "SPY", 160), (Side.BUY, "QQQ", 191),
+        (Side.SELL, "SPY", D(160)), (Side.BUY, "QQQ", D(191)),
     ]  # fmt: skip
     sell, buy = broker.placed
     assert sell.limit_price == D("598.80") and buy.limit_price == D("501.00")
@@ -300,7 +301,7 @@ def test_unlisted_holding(engine: Engine, clock: Clock) -> None:
     with Session(engine) as s, s.begin():
         s.add(PositionSnapshot(snapshot_date=PREV, mode="paper", symbol="AAPL", qty=1,
                                avg_cost=D("1"), market_value=D("1")))  # fmt: skip
-    broker.pos["AAPL"] = 1
+    broker.pos["AAPL"] = D(1)
     with pytest.raises(ExecutionError, match="白名单外"):
         make(engine, broker, clock).run(DAY)
     assert broker.placed == []
@@ -365,7 +366,7 @@ def test_recover_cancels_own_open_order(engine: Engine, broker: FakeBroker, cloc
                     order_type="LMT", qty=160, limit_price=D("598.80"),
                     status="SUBMITTED"))  # fmt: skip
     broker.behavior["SPY"] = ["partial"]
-    broker.place_order(OrderRequest(cid, "SPY", Side.SELL, 160, limit_price=D("598.80")))
+    broker.place_order(OrderRequest(cid, "SPY", Side.SELL, D(160), limit_price=D("598.80")))
     report = make(engine, broker, clock).run(DAY)
     assert report.status == "done"
     assert "1001" in broker.cancelled
@@ -380,7 +381,7 @@ def test_recover_cancels_own_open_order(engine: Engine, broker: FakeBroker, cloc
 def test_foreign_open_order_halts(engine: Engine, broker: FakeBroker, clock: Clock) -> None:
     cid = make_client_order_id(date(2026, 10, 28), STRATEGY, "TLT", Side.BUY, 1)
     broker.behavior["TLT"] = ["hang"]
-    broker.place_order(OrderRequest(cid, "TLT", Side.BUY, 10, limit_price=D("90")))
+    broker.place_order(OrderRequest(cid, "TLT", Side.BUY, D(10), limit_price=D("90")))
     report = make(engine, broker, clock).run(DAY)
     assert report.status == "halted" and "非本次运行" in report.message
     assert halted(engine) and broker.cancelled == []
@@ -438,3 +439,130 @@ def test_signal_of_other_mode_ignored(engine: Engine, broker: FakeBroker, clock:
         s.query(Signal).update({Signal.mode: "live"})
     with pytest.raises(ExecutionError, match="信号"):
         make(engine, broker, clock).run(DAY)
+
+
+def test_fractional_capability_frozen_and_unknown_halts(
+    engine: Engine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRADING_MODE", "sim")
+    with Session(engine) as s, s.begin():
+        s.query(PositionSnapshot).delete()
+        s.query(Signal).delete()
+        s.add(
+            PositionSnapshot(
+                snapshot_date=PREV,
+                mode="sim",
+                symbol="SPY",
+                qty=D("1.5"),
+                avg_cost=D("600"),
+                market_value=D("900"),
+            )
+        )
+        s.add(
+            Signal(
+                mode="sim",
+                strategy=STRATEGY,
+                signal_date=PREV,
+                target_weights={"QQQ": 1.0},
+                data_as_of=PREV,
+            )
+        )
+    cfg = Settings(
+        broker="sim",
+        executor={"allow_fractional": True, "fractional_scale": 4},
+        risk={"symbol_whitelist": ["SPY", "QQQ"], "max_order_usd": "10000"},
+    )
+    b = FakeBroker(clock, "100", {"SPY": D("1.5")})
+    b.fractional_caps = {
+        "SPY": FractionalSupport.SUPPORTED,
+        "QQQ": FractionalSupport.SUPPORTED,
+    }
+    report = Executor(engine, b, cfg, Notes(), STRATEGY, now=clock.now, sleep=clock.sleep).run(DAY)
+    assert report.status == "done"
+    assert b.fractional_calls == 1  # 卖出和买入两阶段共用冻结快照
+
+    # UNKNOWN 能力必须熔断
+    with Session(engine) as s, s.begin():
+        s.query(PositionSnapshot).delete()
+        s.query(Fill).delete()
+        s.query(Order).delete()
+        s.add(
+            PositionSnapshot(
+                snapshot_date=PREV,
+                mode="sim",
+                symbol="SPY",
+                qty=D("1.5"),
+                avg_cost=D("600"),
+                market_value=D("900"),
+            )
+        )
+    b2 = FakeBroker(clock, "100", {"SPY": D("1.5")})
+    b2.fractional_caps = {"SPY": FractionalSupport.SUPPORTED, "QQQ": FractionalSupport.UNKNOWN}
+    report2 = Executor(engine, b2, cfg, Notes(), STRATEGY, now=clock.now, sleep=clock.sleep).run(
+        DAY
+    )
+    assert report2.status == "halted" and halted(engine)
+    assert b2.placed == []
+
+
+def test_fractional_dust_non_closing_vs_closing(
+    engine: Engine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRADING_MODE", "sim")
+    cfg = Settings(
+        broker="sim",
+        executor={"allow_fractional": True, "fractional_scale": 4},
+        risk={"symbol_whitelist": ["SPY", "QQQ"], "max_order_usd": "10000"},
+    )
+    # 非清仓买单部分成交后剩 0.0001 股（~$0.05 < $1）：停止重挂、记备注、不报错
+    with Session(engine) as s, s.begin():
+        s.query(PositionSnapshot).delete()
+        s.query(Signal).delete()
+        s.add(
+            Signal(
+                mode="sim",
+                strategy=STRATEGY,
+                signal_date=PREV,
+                target_weights={"QQQ": 1.0},
+                data_as_of=PREV,
+            )
+        )
+    b = FakeBroker(clock, "1000", {})
+    b.fractional_caps = {"QQQ": FractionalSupport.SUPPORTED}
+    b.behavior["QQQ"] = ["partial_dust"]
+    report = Executor(engine, b, cfg, Notes(), STRATEGY, now=clock.now, sleep=clock.sleep).run(DAY)
+    assert report.status == "done"
+    assert len(b.placed) == 1  # 未重挂残单
+    assert "残单跳过重挂" in report.message
+
+    # 清仓卖单部分成交后剩 0.0001 股（~$0.06 < $1）：停止重试并抛 ExecutionError
+    with Session(engine) as s, s.begin():
+        s.query(PositionSnapshot).delete()
+        s.query(Fill).delete()
+        s.query(Order).delete()
+        s.query(Signal).delete()
+        s.add(
+            PositionSnapshot(
+                snapshot_date=PREV,
+                mode="sim",
+                symbol="SPY",
+                qty=D("1.5"),
+                avg_cost=D("600"),
+                market_value=D("900"),
+            )
+        )
+        s.add(
+            Signal(
+                mode="sim",
+                strategy=STRATEGY,
+                signal_date=PREV,
+                target_weights={},
+                data_as_of=PREV,
+            )
+        )
+    b2 = FakeBroker(clock, "100", {"SPY": D("1.5")})
+    b2.fractional_caps = {"SPY": FractionalSupport.SUPPORTED}
+    b2.behavior["SPY"] = ["partial_dust"]
+    with pytest.raises(ExecutionError, match="清仓残单"):
+        Executor(engine, b2, cfg, Notes(), STRATEGY, now=clock.now, sleep=clock.sleep).run(DAY)
+    assert len(b2.placed) == 1  # 未盲目重试

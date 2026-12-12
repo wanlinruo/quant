@@ -34,10 +34,13 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from quant.broker.base import Broker
+from quant.broker.sim import CostModel
 from quant.broker.tiger import BrokerError
 from quant.core.calendar import TradingCalendar, get_calendar
 from quant.core.models import (
+    MIN_SHARE_QTY,
     AccountSnapshot,
+    FractionalSupport,
     OrderRequest,
     OrderState,
     OrderStatus,
@@ -45,13 +48,21 @@ from quant.core.models import (
     Position,
     Quote,
     Side,
+    format_qty,
     make_client_order_id,
     parse_client_order_id,
 )
 from quant.core.safety import OrderNotAllowedError
 from quant.core.settings import Settings
 from quant.db.models import Fill, Order, Signal
-from quant.engine.orders import OrderPlanParams, PlannedOrder, plan_orders
+from quant.engine.orders import (
+    FractionalCapabilityError,
+    InsufficientSalableError,
+    OrderPlanParams,
+    PlannedOrder,
+    UnsupportedFractionalPositionError,
+    plan_orders,
+)
 from quant.engine.reconcile import halt_trading, reconcile, trading_enabled
 from quant.notify.base import Level, Notifier
 from quant.risk.rules import (
@@ -70,6 +81,7 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 _CENT = Decimal("0.01")
 _TICK_SUB_DOLLAR = Decimal("0.0001")
+_MIN_FRACTIONAL_NOTIONAL_USD = Decimal("1")
 _OPEN_STATES = tuple(s.value for s in OrderState if not s.is_terminal)
 
 
@@ -93,7 +105,10 @@ class ExecutionReport:
         lines = [f"{self.trade_date} {self.strategy}：{self.status} {self.message}".strip()]
         for o in self.orders:
             px = f"@ {o.avg_fill_price}" if o.avg_fill_price is not None else ""
-            lines.append(f"- {o.side} {o.symbol} {o.filled_qty}/{o.qty} {o.state} {px}".rstrip())
+            lines.append(
+                f"- {o.side} {o.symbol} {format_qty(o.filled_qty)}/{format_qty(o.qty)} "
+                f"{o.state} {px}".rstrip()
+            )
         return "\n".join(lines)
 
 
@@ -103,7 +118,8 @@ class _Working:
 
     symbol: str
     side: Side
-    remaining: int
+    remaining: Decimal
+    closing: bool = False
     attempts: int = 0
     order_id: str | None = None
     client_order_id: str = ""
@@ -145,6 +161,8 @@ class Executor:
     ) -> None:
         if settings.trading_mode == "live":
             raise OrderNotAllowedError("实盘执行需在 Phase 5 经用户明确确认后开启")
+        if settings.trading_mode == "paper" and settings.executor.allow_fractional:
+            raise OrderNotAllowedError("TRADING_MODE=paper 模拟账户不支持碎股")
         self._engine = engine
         self._broker = broker
         self._mode = settings.trading_mode
@@ -159,15 +177,25 @@ class Executor:
         self._ex = ex
         self._offset = Decimal(str(ex.limit_offset))
         self._timeout = timedelta(minutes=ex.order_timeout_minutes)
+        cost_model = (
+            CostModel.from_settings(settings.costs)
+            if settings.costs.commission_per_share is not None
+            and settings.costs.min_commission is not None
+            else None
+        )
         self._plan_params = OrderPlanParams(
             cash_buffer=Decimal(str(ex.cash_buffer)),
             min_trade_usd=Decimal(str(ex.min_trade_usd)),
             min_weight_diff=Decimal(str(_min_weight_diff(strategy, ex.min_weight_diff))),
             # 估算买入成本的余量须覆盖限价上浮，另留 0.3% 给佣金与价格变动
             price_margin=self._offset + Decimal("0.003"),
+            qty_scale=ex.fractional_scale if ex.allow_fractional else 0,
+            cost_model=cost_model,
         )
         self._active: list[_Working] = []
         self._done: list[OrderStatus] = []
+        self._notes: list[str] = []
+        self._fractional_cap: dict[str, FractionalSupport] | None = None
         self._trade_date: date | None = None
         self._session_open = datetime.min.replace(tzinfo=UTC)
         self._deadline = datetime.min.replace(tzinfo=UTC)
@@ -177,7 +205,8 @@ class Executor:
     def run(self, trade_date: date) -> ExecutionReport:
         """执行一个交易日。熔断、风控拒绝返回报告；执行失败抛出 ExecutionError。"""
         self._trade_date = trade_date
-        self._active, self._done = [], []
+        self._active, self._done, self._notes = [], [], []
+        self._fractional_cap = None
         try:
             self._limits = RiskLimits.from_settings(
                 self._settings, whitelist_extra(self._settings, trade_date)
@@ -261,7 +290,10 @@ class Executor:
             if violations:
                 return self._report("rejected", "卖出已完成，买入被拒：" + summarize(violations))
             self._work(buys)
-        return self._report("done", f"{len(self._done)} 笔订单")
+        msg = f"{len(self._done)} 笔订单"
+        if self._notes:
+            msg += "；" + "；".join(self._notes)
+        return self._report("done", msg)
 
     # ---- 计算 ----
 
@@ -288,19 +320,45 @@ class Executor:
         violations += check_quotes(quotes, symbols, self._session_open)
         if violations:
             raise ExecutionError(summarize(violations))
+        # 开启碎股时在卖出阶段前一次性查询并冻结能力快照，供卖出/买入两阶段共用
+        params = self._plan_params
+        if self._ex.allow_fractional:
+            if self._fractional_cap is None:
+                self._fractional_cap = self._broker.fractional_support(symbols)
+            params = OrderPlanParams(
+                cash_buffer=params.cash_buffer,
+                min_trade_usd=params.min_trade_usd,
+                min_weight_diff=params.min_weight_diff,
+                price_margin=params.price_margin,
+                qty_scale=params.qty_scale,
+                fractional_support=self._fractional_cap,
+                cost_model=params.cost_model,
+            )
         # 参考价：买卖方向未知时统一用最新价，下单时再按方向取买一/卖一
         prices = {s: quotes[s].last for s in symbols}
-        plan = plan_orders(
-            weights,
-            {s: p.qty for s, p in positions.items()},
-            prices,
-            account.net_liquidation,
-            account.cash,
-            self._plan_params,
-        )
+        salable = {s: p.salable_qty for s, p in positions.items() if p.salable_qty is not None}
+        skipped: list[str] = []
+        try:
+            plan = plan_orders(
+                weights,
+                {s: p.qty for s, p in positions.items()},
+                prices,
+                account.net_liquidation,
+                account.cash,
+                params,
+                salable=salable or None,
+                skipped=skipped,
+            )
+        except (
+            FractionalCapabilityError,
+            UnsupportedFractionalPositionError,
+            InsufficientSalableError,
+        ) as e:
+            self._halt(str(e))
+        self._notes.extend(skipped)
         return account, plan
 
-    def _request(self, p: PlannedOrder | _Working, qty: int, ref: Decimal) -> OrderRequest:
+    def _request(self, p: PlannedOrder | _Working, qty: Decimal, ref: Decimal) -> OrderRequest:
         assert self._trade_date is not None
         attempt = self._next_attempt(p.symbol, p.side)
         cid = make_client_order_id(self._trade_date, self._strategy, p.symbol, p.side, attempt)
@@ -386,9 +444,31 @@ class Executor:
         w.placed_at, w.cancel_at = self._now(), None
         w.attempts += 1
 
+    def _check_resubmit_dust(self, w: _Working) -> bool:
+        """重挂唯一入口残单检查：低于最小股数或低于 $1 估算金额时禁止继续重挂。
+
+        - 非清仓残单：停止重挂、记 WARNING 并汇总至报告，已成交部分已入库，对账精确一致。
+        - 清仓残单：停止无效重试并抛 ExecutionError，通知人工核查小额碎股清仓规则。
+        """
+        ref = self._quote(w.symbol).reference_price(w.side)
+        est = w.remaining * ref
+        if w.remaining >= MIN_SHARE_QTY and est >= _MIN_FRACTIONAL_NOTIONAL_USD:
+            return True
+        detail = (
+            f"{w.side} {w.symbol} 部分成交后剩余 {format_qty(w.remaining)} 股"
+            f"（约 ${est:.2f}，低于最小重挂阈值）"
+        )
+        if w.closing:
+            log.error("清仓残单无法重挂：%s", detail)
+            raise ExecutionError(f"清仓残单未完成，需人工核查：{detail}")
+        log.warning("非清仓残单停止重挂，次日自然对齐：%s", detail)
+        self._notes.append(f"残单跳过重挂：{detail}")
+        w.remaining = Decimal(0)
+        return False
+
     def _work(self, planned: list[PlannedOrder]) -> None:
         """提交并跟踪一批同方向订单，直到全部成交；失败抛出 ExecutionError。"""
-        self._active = [_Working(p.symbol, p.side, p.qty) for p in planned]
+        self._active = [_Working(p.symbol, p.side, p.qty, closing=p.closing) for p in planned]
         for w in self._active:
             self._submit(w)
         while any(w.remaining > 0 for w in self._active):
@@ -411,13 +491,15 @@ class Executor:
                     if late:
                         raise ExecutionError(
                             f"收盘前 {self._ex.stop_before_close_minutes} 分钟仍未完成："
-                            f"{w.side} {w.symbol} 剩余 {w.remaining} 股"
+                            f"{w.side} {w.symbol} 剩余 {format_qty(w.remaining)} 股"
                         )
                     if w.attempts > self._ex.max_retries:
                         raise ExecutionError(
                             f"{w.side} {w.symbol} 重试 {self._ex.max_retries} 次仍未完全成交，"
-                            f"剩余 {w.remaining} 股"
+                            f"剩余 {format_qty(w.remaining)} 股"
                         )
+                    if not self._check_resubmit_dust(w):
+                        continue
                     self._submit(w)
                 elif w.cancel_at is None:
                     assert w.placed_at is not None
