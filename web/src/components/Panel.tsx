@@ -17,7 +17,7 @@ export function Panel({ title, right, children, scroll, live, height, grow }: Pr
   return (
     <section className={`panel${live ? " live-account" : ""}`} style={{ ...(height ? { height } : {}), ...(grow ? { flex: "1 1 auto" } : {}) }}>
       <div className="panel-h">
-        <b>{title}</b>
+        <h2>{title}</h2>
         <span>{right}</span>
       </div>
       <div className={`panel-b${scroll ? " scroll" : ""}`}>{children}</div>

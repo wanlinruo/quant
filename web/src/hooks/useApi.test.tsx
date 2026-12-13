@@ -20,4 +20,22 @@ describe("useApi refresh", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(fetch).toHaveBeenCalledTimes(3);
   });
+
+  it("aborts in-flight fetch on unmount and surfaces timeout errors", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      signals.push(init?.signal ?? undefined);
+      return new Promise<Response>(() => {});
+    });
+    const hook = renderHook(() => useApi("/api/slow"));
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+    hook.unmount();
+    expect(signals[0]?.aborted).toBe(true);
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+    const timedOut = renderHook(() => useApi("/api/timeout"));
+    await act(async () => {});
+    expect(timedOut.result.current.error?.message).toBe("请求超时，请稍后重试");
+  });
 });

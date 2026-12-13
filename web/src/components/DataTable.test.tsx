@@ -17,8 +17,23 @@ describe("DataTable", () => {
       />,
     );
     expect(screen.getByRole("columnheader", { name: "数量" })).toHaveClass("r");
+    expect(screen.getByRole("columnheader", { name: "数量" })).toHaveAttribute("scope", "col");
     expect(screen.getByRole("cell", { name: "1" })).toHaveClass("r");
     expect(screen.getByRole("columnheader", { name: "名称" })).not.toHaveClass("r");
+    expect(screen.getByRole("region", { name: "数据表" })).toHaveAttribute("tabindex", "0");
+  });
+
+  it("supports custom ariaLabel and sticky first column", () => {
+    render(
+      <DataTable<Row>
+        ariaLabel="持仓表"
+        stickyFirstCol
+        columns={[{ key: "name", label: "名称" }]}
+        rows={[{ name: "A", n: 1 }]}
+        rowKey={(r) => r.name}
+      />,
+    );
+    expect(screen.getByRole("region", { name: "持仓表" })).toHaveClass("sticky-col");
   });
 
   it("shows empty state", () => {

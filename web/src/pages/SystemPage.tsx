@@ -32,6 +32,7 @@ export function SystemPage() {
 
   return (
     <div className="page">
+      <h1 className="visually-hidden">系统监控</h1>
       <ApiState result={overview}>
         {(o) => (
           <>
