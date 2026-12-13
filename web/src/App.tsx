@@ -1,16 +1,17 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router";
 import { api, ApiError } from "./api/client";
 import type { MarketOverview, Meta } from "./api/types";
 import { TopBar } from "./components/TopBar";
 import { useAccount } from "./hooks/useAccount";
 import { useApi } from "./hooks/useApi";
-import { BacktestPage } from "./pages/BacktestPage";
 import { MarketPage } from "./pages/MarketPage";
-import { PortfolioPage } from "./pages/PortfolioPage";
-import { StockPage } from "./pages/StockPage";
-import { SystemPage } from "./pages/SystemPage";
 import { ShellContext } from "./shell";
+
+const PortfolioPage = lazy(() => import("./pages/PortfolioPage").then((m) => ({ default: m.PortfolioPage })));
+const BacktestPage = lazy(() => import("./pages/BacktestPage").then((m) => ({ default: m.BacktestPage })));
+const SystemPage = lazy(() => import("./pages/SystemPage").then((m) => ({ default: m.SystemPage })));
+const StockPage = lazy(() => import("./pages/StockPage").then((m) => ({ default: m.StockPage })));
 
 function Shell({ meta }: { meta: Meta }) {
   const { account, setAccount } = useAccount(meta);
@@ -20,15 +21,17 @@ function Shell({ meta }: { meta: Meta }) {
       <a href="#main-content" className="skip-link">跳到主要内容</a>
       <TopBar meta={meta} account={account} onAccountChange={setAccount} market={market.data} />
       <main id="main-content" tabIndex={-1}>
-        <Routes>
-          <Route path="/" element={<MarketPage />} />
-          <Route path="/portfolio" element={<PortfolioPage />} />
-          <Route path="/backtest" element={<BacktestPage />} />
-          <Route path="/backtest/:id" element={<BacktestPage />} />
-          <Route path="/system" element={<SystemPage />} />
-          <Route path="/stock/:symbol" element={<StockPage />} />
-          <Route path="*" element={<div className="page"><div className="empty">页面不存在</div></div>} />
-        </Routes>
+        <Suspense fallback={<div className="page muted">加载中…</div>}>
+          <Routes>
+            <Route path="/" element={<MarketPage />} />
+            <Route path="/portfolio" element={<PortfolioPage />} />
+            <Route path="/backtest" element={<BacktestPage />} />
+            <Route path="/backtest/:id" element={<BacktestPage />} />
+            <Route path="/system" element={<SystemPage />} />
+            <Route path="/stock/:symbol" element={<StockPage />} />
+            <Route path="*" element={<div className="page"><div className="empty">页面不存在</div></div>} />
+          </Routes>
+        </Suspense>
       </main>
       <footer className="footer">
         图表由{" "}
