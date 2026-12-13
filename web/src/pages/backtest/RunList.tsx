@@ -39,7 +39,7 @@ export function RunList({ result, selected, currentId, max, canCreate, onOpen, o
   );
   return (
     <Panel title="回测记录" right={<button type="button" className="btn" disabled={!canCreate} onClick={onCreate}>+ 新建回测</button>}>
-      <Tabs tabs={FILTERS.map((x) => ({ key: x.key, label: x.label }))} value={f} onChange={setF} />
+      <Tabs ariaLabel="回测状态筛选" tabs={FILTERS.map((x) => ({ key: x.key, label: x.label }))} value={f} onChange={setF} />
       <ApiState result={result}>{() => (
       <div className="runs" style={{ marginTop: 6 }}>
         {shown.map((r) => {

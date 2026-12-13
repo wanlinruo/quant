@@ -99,7 +99,7 @@ export function BacktestPage() {
   return (
     <div className="page">
       <h1 className="visually-hidden">策略回测</h1>
-      {notice && <div className="pill ok" style={{ alignSelf: "flex-start", padding: "4px 10px" }}>{notice}</div>}
+      {notice && <div className="pill ok" role="status" style={{ alignSelf: "flex-start", padding: "4px 10px" }}>{notice}</div>}
       {dataStatus.data && <DataStatusBar s={dataStatus.data} />}
       <Grid>
         <Cell span={3}>
@@ -133,7 +133,7 @@ export function BacktestPage() {
                 oosStart={a?.oos_start ?? "2023-01-01"}
                 marks={trade ? [trade.open_date, ...(trade.close_date ? [trade.close_date] : [])] : undefined}
               />
-              <Panel title={TABS.find((t) => t.key === tab)?.label ?? ""} right={<Tabs tabs={TABS.map((t) => ({ key: t.key, label: t.label }))} value={tab} onChange={setTab} />}>
+              <Panel title={TABS.find((t) => t.key === tab)?.label ?? ""} right={<Tabs ariaLabel="回测分析标签" tabs={TABS.map((t) => ({ key: t.key, label: t.label }))} value={tab} onChange={setTab} />}>
                 <TabBody tab={tab} a={a} loading={analysis.loading} error={analysis.error?.message ?? null} runId={current.id} trade={trade?.seq ?? null} onTrade={(t) => setPicked({ run: current.id, t })} />
               </Panel>
             </div>

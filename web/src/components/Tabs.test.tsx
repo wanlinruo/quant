@@ -39,4 +39,9 @@ describe("Tabs", () => {
     await user.keyboard("{End}");
     expect(tabs[2]).toHaveFocus();
   });
+
+  it("uses custom ariaLabel when provided", () => {
+    render(<Tabs ariaLabel="净值区间" tabs={[...OPTIONS]} value="one" onChange={() => {}} />);
+    expect(screen.getByRole("tablist", { name: "净值区间" })).toBeInTheDocument();
+  });
 });

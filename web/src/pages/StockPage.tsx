@@ -136,7 +136,7 @@ export function StockPage() {
               {p && Object.keys(p.periods).length ? (
                 <table className="dt compact">
                   <thead>
-                    <tr><th />{PERIOD_KEYS.map((k) => <th key={k} className="r">{PERIOD_TEXT[k]}</th>)}</tr>
+                    <tr><th scope="col" />{PERIOD_KEYS.map((k) => <th key={k} scope="col" className="r">{PERIOD_TEXT[k]}</th>)}</tr>
                   </thead>
                   <tbody>
                     <tr><td>{symbol}</td>{PERIOD_KEYS.map((k) => <td key={k} className={`r num ${tone(p.periods[k])}`}>{sp(p.periods[k])}</td>)}</tr>
@@ -178,7 +178,7 @@ export function StockPage() {
             <Panel
               grow
               title={tab === "strategy" ? "我的策略" : tab === "news" ? "新闻" : tab === "earnings" ? "财报" : "回测中的表现"}
-              right={<Tabs tabs={[{ key: "strategy", label: "我的策略" }, { key: "news", label: "新闻" }, { key: "earnings", label: "财报" }, { key: "backtest", label: "回测中的表现" }]} value={tab} onChange={setTab} />}
+              right={<Tabs ariaLabel="个股详情标签" tabs={[{ key: "strategy", label: "我的策略" }, { key: "news", label: "新闻" }, { key: "earnings", label: "财报" }, { key: "backtest", label: "回测中的表现" }]} value={tab} onChange={setTab} />}
             >
               {tab === "strategy" && <StrategyTab p={p} account={account} focus={focus} onFocus={setFocus} />}
               {tab === "news" && (extrasNote(x, news.length > 0, "每天收盘后更新", !!x?.news_updated && "近 7 天无相关新闻") ?? <StockNews items={news} testId="stock-news-tab" />)}
@@ -244,7 +244,7 @@ export function StockPage() {
               {extrasNote(x, peers.length > 0, "随首页市场数据更新", x?.in_sp500 === false && "非标普 500 成分股，无同板块数据") ?? (
                 <table className="dt compact" data-testid="peers">
                   <thead>
-                    <tr><th>代码</th><th className="r">市值</th><th className="r">1日</th><th className="r">今年</th></tr>
+                    <tr><th scope="col">代码</th><th scope="col" className="r">市值</th><th scope="col" className="r">1日</th><th scope="col" className="r">今年</th></tr>
                   </thead>
                   <tbody>
                     {peers.map((r) => (
@@ -311,15 +311,27 @@ function StrategyTab({ p, account, focus, onFocus }: { p: StockProfile | null; a
       <Cell span={12}>
         <Panel title="交易记录" right={<span className="muted sm">{account === "live" ? "实盘" : account === "paper" ? "模拟盘" : "本地模拟"} · 点击行在图上定位</span>}>
           {p.trades.length ? (
-            <div className="table-wrap" style={{ maxHeight: 220 }}>
+            <div className="table-wrap" style={{ maxHeight: 220 }} tabIndex={0} role="region" aria-label="交易记录">
               <table className="dt" data-testid="trades">
-                <thead><tr><th>时间 (ET)</th><th>方向</th><th className="r">数量</th><th className="r">价格</th><th className="r">佣金</th></tr></thead>
+                <thead><tr><th scope="col">时间 (ET)</th><th scope="col">方向</th><th scope="col" className="r">数量</th><th scope="col" className="r">价格</th><th scope="col" className="r">佣金</th></tr></thead>
                 <tbody>
                   {p.trades.map((f, i) => {
                     const d = toETDate(f.filled_at);
                     return (
                       <tr key={`${f.filled_at}-${i}`} className="click" aria-selected={focus === d} onClick={() => onFocus(d)}>
-                        <td>{formatDateTimeET(f.filled_at)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="row-btn"
+                            aria-pressed={focus === d}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onFocus(d);
+                            }}
+                          >
+                            {formatDateTimeET(f.filled_at)}
+                          </button>
+                        </td>
                         <td><span className={`pill ${f.side === "BUY" ? "ok" : "err"}`}>{f.side === "BUY" ? "买入" : "卖出"}</span></td>
                         <td className="r num">{qty(f.qty)}</td>
                         <td className="r num">{num(f.price)}</td>
@@ -343,7 +355,7 @@ function EarningsHistory({ p }: { p: StockProfile | null }) {
   if (!p || p.earnings.history.length === 0) return <EmptyState />;
   return (
     <table className="dt compact">
-      <thead><tr><th>反应日</th><th className="r">当天涨跌</th></tr></thead>
+      <thead><tr><th scope="col">反应日</th><th scope="col" className="r">当天涨跌</th></tr></thead>
       <tbody>
         {p.earnings.history.toReversed().map((e) => (
           <tr key={e.date}><td>{e.date}</td><td className={`r num ${tone(e.move)}`}>{sp(e.move, 1)}</td></tr>

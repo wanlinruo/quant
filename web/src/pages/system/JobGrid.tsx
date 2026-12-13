@@ -1,5 +1,6 @@
 import type { SysAttemptOut, SysCellOut, SysGridOut } from "../../api/types";
 import { ApiState } from "../../components/ApiState";
+import { DrawerDialog } from "../../components/DrawerDialog";
 import { useApi } from "../../hooks/useApi";
 import { formatDateTimeET } from "../../lib/time";
 import { duration, STATUS_TEXT } from "./labels";
@@ -16,13 +17,13 @@ export function JobGrid({ grid, onPick }: { grid: SysGridOut; onPick: (p: Pick) 
       <table data-testid="job-grid">
         <thead>
           <tr>
-            <th>任务</th>
-            <th className="jg-dates">
+            <th scope="col">任务</th>
+            <th scope="col" className="jg-dates">
               <span>{grid.dates[0]?.slice(5)}</span>
               <span>{grid.dates.at(-1)?.slice(5)}</span>
             </th>
-            <th className="r">成功率</th>
-            <th className="r">平均耗时</th>
+            <th scope="col" className="r">成功率</th>
+            <th scope="col" className="r">平均耗时</th>
           </tr>
         </thead>
         <tbody>
@@ -63,11 +64,7 @@ export function JobGrid({ grid, onPick }: { grid: SysGridOut; onPick: (p: Pick) 
 export function AttemptsDialog({ mode, pick, onClose }: { mode: string; pick: Pick; onClose: () => void }) {
   const runs = useApi<SysAttemptOut[]>("/api/system/job-runs", { mode, job: pick.job, date: pick.date });
   return (
-    <aside className="drawer sys-drawer" role="dialog" aria-label="运行详情">
-      <div className="panel-h">
-        <b style={{ fontSize: 15 }}>{pick.job} · {pick.date}</b>
-        <button type="button" className="btn2" onClick={onClose}>收起</button>
-      </div>
+    <DrawerDialog title={`${pick.job} · ${pick.date}`} closeLabel="收起" className="drawer sys-drawer" autoFocusClose onClose={onClose}>
       <ApiState result={runs}>
         {(rows) => (
           <div className="attempts">
@@ -79,12 +76,12 @@ export function AttemptsDialog({ mode, pick, onClose }: { mode: string; pick: Pi
                   <span className="muted num">{duration(a.duration_s)}</span>
                 </div>
                 <div className="muted num">{formatDateTimeET(a.started_at)} → {formatDateTimeET(a.finished_at)} ET</div>
-                {a.error && <pre className="err-pre">{a.error}</pre>}
+                {a.error && <pre className="err-pre" tabIndex={0}><code>{a.error}</code></pre>}
               </div>
             ))}
           </div>
         )}
       </ApiState>
-    </aside>
+    </DrawerDialog>
   );
 }

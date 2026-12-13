@@ -187,8 +187,8 @@ function PerformancePanel({ perf, live }: { perf: ReturnType<typeof useApi<Perfo
       height={ROW2_H}
       right={
         <>
-          <Tabs tabs={RANGES.map((r) => ({ key: r.key, label: r.label }))} value={range} onChange={setRange} />
-          <Tabs tabs={[{ key: "ret", label: "收益率" }, { key: "amt", label: "金额" }]} value={unit} onChange={setUnit} />
+          <Tabs ariaLabel="净值区间" tabs={RANGES.map((r) => ({ key: r.key, label: r.label }))} value={range} onChange={setRange} />
+          <Tabs ariaLabel="净值单位" tabs={[{ key: "ret", label: "收益率" }, { key: "amt", label: "金额" }]} value={unit} onChange={setUnit} />
         </>
       }
     >
@@ -216,7 +216,7 @@ function AllocationPanel({ o, live }: { o: PortfolioOverview | null; live: boole
           <div className="alloc-top">
             <Donut parts={alloc.map((a) => ({ label: a.sleeve, value: a.actual, color: SLEEVE_COLOR[a.sleeve] ?? "#666" }))} />
             <table className="dt compact">
-              <thead><tr><th>子仓</th><th className="r">实际</th><th className="r">目标</th></tr></thead>
+              <thead><tr><th scope="col">子仓</th><th scope="col" className="r">实际</th><th scope="col" className="r">目标</th></tr></thead>
               <tbody>
                 {alloc.map((a) => (
                   <tr key={a.sleeve}>
@@ -249,7 +249,7 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
     <Panel
       title={`持仓${holdings.data ? ` · ${holdings.data.length} 只` : ""}`}
       live={live}
-      right={<Tabs tabs={[{ key: "all", label: "全部" }, { key: "swing", label: "波段仓" }, { key: "momentum", label: "动量仓" }]} value={filter} onChange={setFilter} />}
+      right={<Tabs ariaLabel="持仓子仓筛选" tabs={[{ key: "all", label: "全部" }, { key: "swing", label: "波段仓" }, { key: "momentum", label: "动量仓" }]} value={filter} onChange={setFilter} />}
     >
       <div className="muted sm" style={{ marginBottom: 10, lineHeight: 1.8 }} data-testid="portfolio-freshness">
         <div>{intra?.note ?? "盘中估算暂不可用，显示账户快照"}</div>
@@ -266,6 +266,8 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
         {(rows) => (
           <DataTable<HoldingRow>
             maxHeight={420}
+            ariaLabel="持仓明细"
+            stickyFirstCol
             rowKey={(r) => r.symbol}
             rows={rows.filter((r) => filter === "all" || r.sleeve === filter || r.sleeve === "both")}
             columns={[
@@ -287,7 +289,7 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
               { key: "weight", label: "实际 / 目标", align: "right", render: (r) => `${pct(r.weight, 1)} / ${pct(r.target_weight, 1)}` },
               { key: "deviation", label: "偏差", render: (r) => <DeviationBar value={r.deviation ?? null} /> },
               { key: "unrealized_pnl", label: "浮动盈亏", align: "right", render: (r) => <span className={tone(r.unrealized_pnl)}>{r.unrealized_pnl == null ? "—" : signedMoney(r.unrealized_pnl)}</span> },
-              { key: "state", label: "信号状态", render: (r) => (r.state ? <span><span className={`pill ${STATE_CLASS[r.state]}`}>●</span> {r.state_note}</span> : "—") },
+              { key: "state", label: "信号状态", render: (r) => (r.state ? <span><span className={`pill ${STATE_CLASS[r.state]}`} aria-hidden="true">●</span> {r.state_note}</span> : "—") },
               { key: "next_earnings", label: "下次财报", render: (r) => r.next_earnings ?? "—" },
               { key: "holding_days", label: "持有天数", align: "right", render: (r) => r.holding_days },
             ]}
@@ -310,8 +312,8 @@ function ContributionPanel({ base, live }: { base: string; live: boolean }) {
       scroll
       right={
         <>
-          <Tabs tabs={[{ key: "day", label: "今日" }, { key: "month", label: "本月" }]} value={period} onChange={setPeriod} />
-          <Tabs tabs={[{ key: "sym", label: "个股" }, { key: "sleeve", label: "按子仓" }]} value={bySleeve ? "sleeve" : "sym"} onChange={(k) => setBySleeve(k === "sleeve")} />
+          <Tabs ariaLabel="收益贡献周期" tabs={[{ key: "day", label: "今日" }, { key: "month", label: "本月" }]} value={period} onChange={setPeriod} />
+          <Tabs ariaLabel="收益贡献维度" tabs={[{ key: "sym", label: "个股" }, { key: "sleeve", label: "按子仓" }]} value={bySleeve ? "sleeve" : "sym"} onChange={(k) => setBySleeve(k === "sleeve")} />
         </>
       }
     >
@@ -399,6 +401,7 @@ function PreviewPanel({ preview, live }: { preview: ReturnType<typeof useApi<Reb
           <>
             <DataTable<RebalancePreview["rows"][number]>
               maxHeight={ROW5_H - 130}
+              ariaLabel="下次调仓预览"
               rowKey={(r) => `${r.side}-${r.symbol}`}
               rows={d.rows}
               columns={[
@@ -432,7 +435,7 @@ function TradesPanel({ base, live }: { base: string; live: boolean }) {
       title="订单与成交"
       live={live}
       height={ROW5_H}
-      right={<Tabs tabs={[{ key: "orders", label: "订单" }, { key: "fills", label: "成交" }, { key: "closed", label: "已平仓" }]} value={tab} onChange={setTab} />}
+      right={<Tabs ariaLabel="订单与成交视图" tabs={[{ key: "orders", label: "订单" }, { key: "fills", label: "成交" }, { key: "closed", label: "已平仓" }]} value={tab} onChange={setTab} />}
     >
       {tab === "orders" && (
         <ApiState result={orders}>

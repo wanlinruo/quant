@@ -97,8 +97,11 @@ describe("SystemPage", () => {
     expect(within(grid).getByText("50%")).toBeInTheDocument();
     await user.click(grid.querySelector(".jc.retry_success") as HTMLElement);
     const dlg = await screen.findByRole("dialog");
+    expect(dlg.tagName).toBe("DIALOG");
     expect(within(dlg).getByText("超时")).toBeInTheDocument();
     expect(within(dlg).getByText(/daily_data · 2026-10-27/)).toBeInTheDocument();
+    await user.click(within(dlg).getByRole("button", { name: "收起" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("today timeline, sources, risk, upcoming, events, queue and pending resources", async () => {
