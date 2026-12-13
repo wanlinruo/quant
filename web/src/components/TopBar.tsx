@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { NavLink, useNavigate } from "react-router";
 import type { MarketOverview, Meta, Mode } from "../api/types";
 import { formatFreshness } from "../lib/time";
@@ -18,12 +18,21 @@ type Props = { meta: Meta; account: Mode; onAccountChange: (m: Mode) => void; ma
 
 export function TopBar({ meta, account, onAccountChange, market }: Props) {
   const navigate = useNavigate();
+  const searchId = useId();
   const [q, setQ] = useState("");
   const live = account === "live";
 
   useEffect(() => {
     document.title = live ? `[实盘] ${BASE_TITLE}` : BASE_TITLE;
   }, [live]);
+
+  function onSearchSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const sym = q.trim().toUpperCase();
+    if (!sym) return;
+    navigate({ pathname: `/stock/${encodeURIComponent(sym)}`, search: `?account=${account}` });
+    setQ("");
+  }
 
   return (
     <header className="topbar">
@@ -32,26 +41,31 @@ export function TopBar({ meta, account, onAccountChange, market }: Props) {
         <i />
         QUANT
       </span>
-      <nav>
+      <nav aria-label="主导航">
         {NAV.map((n) => (
           <NavLink key={n.to} to={{ pathname: n.to, search: `?account=${account}` }} end={n.end}>
             {n.label}
           </NavLink>
         ))}
       </nav>
-      <input
-        type="search"
-        placeholder="⌕ 搜索代码，如 AAPL"
-        value={q}
-        onChange={(e) => setQ(e.target.value)}
-        onKeyDown={(e) => {
-          const sym = q.trim().toUpperCase();
-          if (e.key === "Enter" && sym) {
-            navigate({ pathname: `/stock/${encodeURIComponent(sym)}`, search: `?account=${account}` });
-            setQ("");
-          }
-        }}
-      />
+      <search className="topbar-search">
+        <form onSubmit={onSearchSubmit}>
+          <label htmlFor={searchId} className="visually-hidden">搜索股票代码</label>
+          <input
+            id={searchId}
+            name="symbol"
+            type="search"
+            placeholder="⌕ 搜索代码，如 AAPL"
+            autoCorrect="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            enterKeyHint="search"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          <button type="submit" className="visually-hidden">搜索</button>
+        </form>
+      </search>
       <MarketTicker text={market?.highlights ?? ""} />
       <div className="topbar-data">
         {market?.status === "ok" ? <MarketFreshness market={market} lastJobFinished={meta.data_as_of} /> : (

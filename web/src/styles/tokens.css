@@ -18,6 +18,9 @@
   --header-h: 22px;
   --row-h: 32px;
   font: 12px/1.45 -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+  color-scheme: dark;
+  accent-color: var(--primary);
+  scrollbar-color: #4a5368 var(--bg);
   color: var(--text);
   background: var(--bg);
 }

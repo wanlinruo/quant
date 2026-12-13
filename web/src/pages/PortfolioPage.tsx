@@ -75,6 +75,7 @@ export function PortfolioPage() {
 
   return (
     <div className="page">
+      <h1 className="visually-hidden">投资组合</h1>
       <div className="muted sm" style={{ marginBottom: 12 }}>
         账户快照截至 {o?.as_of ?? "—"} · 净值、绩效、仓位与信号按账户快照及日线显示；持仓盘中估算见持仓表
       </div>

@@ -17,16 +17,19 @@ function Shell({ meta }: { meta: Meta }) {
   const market = useApi<MarketOverview>("/api/market/overview", undefined, 3 * 60_000);
   return (
     <ShellContext.Provider value={{ meta, account, market }}>
+      <a href="#main-content" className="skip-link">跳到主要内容</a>
       <TopBar meta={meta} account={account} onAccountChange={setAccount} market={market.data} />
-      <Routes>
-        <Route path="/" element={<MarketPage />} />
-        <Route path="/portfolio" element={<PortfolioPage />} />
-        <Route path="/backtest" element={<BacktestPage />} />
-        <Route path="/backtest/:id" element={<BacktestPage />} />
-        <Route path="/system" element={<SystemPage />} />
-        <Route path="/stock/:symbol" element={<StockPage />} />
-        <Route path="*" element={<div className="page"><div className="empty">页面不存在</div></div>} />
-      </Routes>
+      <main id="main-content" tabIndex={-1}>
+        <Routes>
+          <Route path="/" element={<MarketPage />} />
+          <Route path="/portfolio" element={<PortfolioPage />} />
+          <Route path="/backtest" element={<BacktestPage />} />
+          <Route path="/backtest/:id" element={<BacktestPage />} />
+          <Route path="/system" element={<SystemPage />} />
+          <Route path="/stock/:symbol" element={<StockPage />} />
+          <Route path="*" element={<div className="page"><div className="empty">页面不存在</div></div>} />
+        </Routes>
+      </main>
       <footer className="footer">
         图表由{" "}
         <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">

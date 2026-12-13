@@ -42,8 +42,16 @@ describe("TopBar", () => {
       "/?account=live",
       <TopBar meta={mkMeta({ has: { live: true } })} account="live" onAccountChange={vi.fn()} />,
     );
-    await user.type(screen.getByRole("searchbox"), "nvda{Enter}");
+    await user.type(screen.getByRole("searchbox", { name: "搜索股票代码" }), "nvda{Enter}");
     expect(currentLocation()).toBe("/stock/NVDA?account=live");
+  });
+
+  it("wraps search input in a search landmark and form without custom Enter interception", () => {
+    renderAt("/", <TopBar meta={mkMeta()} account="paper" onAccountChange={vi.fn()} />);
+    const box = screen.getByRole("searchbox", { name: "搜索股票代码" });
+    expect(box.closest("search")).not.toBeNull();
+    expect(box.closest("form")).not.toBeNull();
+    expect(screen.getByRole("navigation", { name: "主导航" })).toBeInTheDocument();
   });
 });
 
