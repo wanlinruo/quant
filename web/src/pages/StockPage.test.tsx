@@ -127,6 +127,7 @@ describe("StockPage", () => {
     expect(row).not.toBeNull();
     await user.click(row as HTMLElement);
     expect(row).toHaveAttribute("aria-selected", "true");
+    expect(within(row as HTMLElement).getByRole("button")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("pending modules show 数据接入中", async () => {

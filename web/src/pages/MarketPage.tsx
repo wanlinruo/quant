@@ -211,10 +211,10 @@ export function MarketPage() {
               <Cell span={6}>
                 <Panel title="板块表现" right={<span className="muted sm">SPDR 板块 ETF · 价格涨跌，不含分红 · 按 1日 排序</span>} height={ROW_H}>
                   {m && m.sectors.length ? (
-                    <div className="table-wrap" style={{ maxHeight: ROW_H - 60 }}>
+                    <div className="table-wrap" style={{ maxHeight: ROW_H - 60 }} tabIndex={0} role="region" aria-label="板块表现">
                       <table className="dt">
                         <thead>
-                          <tr><th>板块</th><th className="r">1日</th><th className="r">1周</th><th className="r">1月</th><th className="r">YTD</th><th className="r">相对标普</th><th>1月走势</th></tr>
+                          <tr><th scope="col">板块</th><th scope="col" className="r">1日</th><th scope="col" className="r">1周</th><th scope="col" className="r">1月</th><th scope="col" className="r">YTD</th><th scope="col" className="r">相对标普</th><th scope="col">1月走势</th></tr>
                         </thead>
                         <tbody>
                           {m.sectors.map((s) => (
@@ -273,7 +273,7 @@ function Heatmap({ m, link }: { m: Full | null; link: (s: string) => { pathname:
   return (
     <Panel
       title="标普 500 热力图"
-      right={<Tabs tabs={PERIODS.map((p) => ({ key: p.key, label: p.label }))} value={period} onChange={setPeriod} />}
+      right={<Tabs ariaLabel="热力图周期" tabs={PERIODS.map((p) => ({ key: p.key, label: p.label }))} value={period} onChange={setPeriod} />}
       grow
     >
       <div data-testid="heatmap">
@@ -322,17 +322,17 @@ function Movers({ rows, mine, link }: { rows: MoverOut[] | null; mine: Set<strin
   const [f, setF] = useState<FilterKey>("all");
   const shown = rows ? filterMovers(rows, f, mine) : [];
   return (
-    <Panel title="异动个股" right={<Tabs tabs={FILTERS.map((x) => ({ key: x.key, label: x.label }))} value={f} onChange={setF} />} height={ROW_H}>
+    <Panel title="异动个股" right={<Tabs ariaLabel="异动筛选" tabs={FILTERS.map((x) => ({ key: x.key, label: x.label }))} value={f} onChange={setF} />} height={ROW_H}>
       {rows === null ? (
         <EmptyState kind="pending" />
       ) : (
-        <div className="table-wrap" style={{ maxHeight: ROW_H - 60 }} data-testid="movers">
+        <div className="table-wrap" style={{ maxHeight: ROW_H - 60 }} data-testid="movers" tabIndex={0} role="region" aria-label="异动个股">
           {shown.length === 0 ? (
             <EmptyState />
           ) : (
             <table className="dt">
               <thead>
-                <tr><th>代码</th><th>名称</th><th>板块</th><th className="r">市值</th><th className="r">收盘</th><th className="r">涨跌</th><th className="r">量比</th><th>信号</th><th>原因（关联新闻）</th><th>20 日</th></tr>
+                <tr><th scope="col">代码</th><th scope="col">名称</th><th scope="col">板块</th><th scope="col" className="r">市值</th><th scope="col" className="r">收盘</th><th scope="col" className="r">涨跌</th><th scope="col" className="r">量比</th><th scope="col">信号</th><th scope="col">原因（关联新闻）</th><th scope="col">20 日</th></tr>
               </thead>
               <tbody>
                 {shown.map((x) => (
@@ -375,7 +375,7 @@ function IndexChart({ m }: { m: Full | null }) {
     [days, m, sym],
   );
   return (
-    <Panel title="指数日线（ETF）" right={<span style={{ display: "flex", gap: 8 }}><Tabs tabs={INDEX_RANGES.map((x) => ({ key: x.key, label: x.label }))} value={range} onChange={setRange} /><Tabs tabs={INDICES.map((s) => ({ key: s, label: s }))} value={sym} onChange={setSym} /></span>} height={ROW_H}>
+    <Panel title="指数日线（ETF）" right={<span style={{ display: "flex", gap: 8 }}><Tabs ariaLabel="指数周期" tabs={INDEX_RANGES.map((x) => ({ key: x.key, label: x.label }))} value={range} onChange={setRange} /><Tabs ariaLabel="指数标的" tabs={INDICES.map((s) => ({ key: s, label: s }))} value={sym} onChange={setSym} /></span>} height={ROW_H}>
       {bars.length ? <CandleChart height={ROW_H - 70} bars={bars} mas={[20, 50]} /> : <EmptyState kind="pending" />}
     </Panel>
   );

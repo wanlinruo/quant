@@ -2,10 +2,10 @@ import type { KeyboardEvent } from "react";
 
 type Tab<K extends string> = { key: K; label: string };
 
-type Props<K extends string> = { tabs: Tab<K>[]; value: K; onChange: (key: K) => void };
+type Props<K extends string> = { tabs: Tab<K>[]; value: K; onChange: (key: K) => void; ariaLabel?: string };
 
 /** 面板标题栏右侧的小标签切换。 */
-export function Tabs<K extends string>({ tabs, value, onChange }: Props<K>) {
+export function Tabs<K extends string>({ tabs, value, onChange, ariaLabel = "选项卡" }: Props<K>) {
   function onKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next: number | undefined;
     if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
@@ -19,7 +19,7 @@ export function Tabs<K extends string>({ tabs, value, onChange }: Props<K>) {
   }
 
   return (
-    <span className="tabs" role="tablist" aria-label="选项卡">
+    <span className="tabs" role="tablist" aria-label={ariaLabel}>
       {tabs.map((t, index) => (
         <button
           key={t.key}

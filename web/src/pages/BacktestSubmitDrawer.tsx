@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../api/client";
 import type { BacktestDefaults, BacktestSubmit, ParamField, SubmitResult } from "../api/types";
+import { DrawerDialog } from "../components/DrawerDialog";
 import { useApi } from "../hooks/useApi";
 
 /** “复制参数新建”：用某次回测的策略、区间、资金、参数与成本预填 */
@@ -35,11 +36,11 @@ function parse(f: ParamField, text: string): unknown {
 }
 
 /** 改过的数字字段是否有效（空或非数字不提交） */
-function invalidFields(fields: ParamField[], edits: Record<string, string>): string[] {
+function invalidFieldIds(fields: ParamField[], edits: Record<string, string>): string[] {
   return fields
     .filter((f) => (f.type === "int" || f.type === "float") && edits[fieldId(f)] !== undefined)
     .filter((f) => !Number.isFinite(Number(edits[fieldId(f)])) || edits[fieldId(f)].trim() === "")
-    .map((f) => `${fieldId(f)} 须为数字`);
+    .map((f) => fieldId(f));
 }
 
 /** 只提交与默认值不同的参数；嵌套组只含改过的子键 */
@@ -65,8 +66,6 @@ function initialEdits(params: Record<string, unknown>): Record<string, string> {
   return out;
 }
 
-const STATUS_STYLE = { position: "fixed", top: 0, right: 0, bottom: 0, width: 440 } as const;
-
 /** 新建回测：面板唯一的写操作，只插入一条排队任务，由 backtest-worker 执行。 */
 export function BacktestSubmitDrawer({ defaults, initial, onClose, onSubmitted }: Props) {
   const p = initial?.params ?? {};
@@ -89,17 +88,26 @@ export function BacktestSubmitDrawer({ defaults, initial, onClose, onSubmitted }
   // “复制参数新建”时用那次回测的参数预填（只对非表单策略）
   const [edits, setEdits] = useState<Record<string, string>>(() => (initial && initial.strategy !== "etf_momentum" ? initialEdits(p) : {}));
   const [errors, setErrors] = useState<string[]>([]);
+  const [invalidIds, setInvalidIds] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [robust, setRobust] = useState(false);
+  const errorRef = useRef<HTMLDivElement>(null);
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
 
-  async function submit() {
-    const bad = form.strategy === "etf_momentum" ? [] : invalidFields(schema.data?.[form.strategy] ?? [], edits);
-    if (bad.length) {
-      setErrors(bad);
+  useEffect(() => {
+    if (errors.length > 0) errorRef.current?.focus();
+  }, [errors]);
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const badIds = form.strategy === "etf_momentum" ? [] : invalidFieldIds(schema.data?.[form.strategy] ?? [], edits);
+    if (badIds.length) {
+      setInvalidIds(new Set(badIds));
+      setErrors(badIds.map((id) => `${id} 须为数字`));
       return;
     }
     setBusy(true);
+    setInvalidIds(new Set());
     setErrors([]);
     const body: BacktestSubmit = {
       strategy: form.strategy,
@@ -132,7 +140,7 @@ export function BacktestSubmitDrawer({ defaults, initial, onClose, onSubmitted }
   const field = (label: string, k: keyof typeof form, type = "text", max?: string, min?: string) => (
     <label className="field">
       <span>{label}</span>
-      <input type={type} value={form[k] as string} onChange={set(k)} max={max} min={min} />
+      <input name={k} type={type} value={form[k] as string} onChange={set(k)} max={max} min={min} />
     </label>
   );
   // 标的池与动量参数只属于 etf_momentum；其它策略沿用服务器配置（与模拟盘一致）
@@ -140,67 +148,82 @@ export function BacktestSubmitDrawer({ defaults, initial, onClose, onSubmitted }
   const maxEnd = defaults.data_end ?? defaults.end;
 
   return (
-    <aside className="drawer" style={STATUS_STYLE} role="dialog" aria-label="新建回测">
-      <div className="panel-h">
-        <b style={{ fontSize: 15 }}>新建回测</b>
-        <button type="button" className="btn2" onClick={onClose}>关闭</button>
-      </div>
-      <label className="field">
-        <span>策略</span>
-        <select
-          value={form.strategy}
-          onChange={(e) => {
-            setForm({ ...form, strategy: e.target.value });
-            setEdits({}); // 改过的参数只属于原策略
-          }}
-        >
-          {defaults.strategies.map((s) => <option key={s}>{s}</option>)}
-        </select>
-      </label>
-      <div className="two">{field("开始", "start", "date", maxEnd, defaults.min_start ?? undefined)}{field("结束", "end", "date", maxEnd, defaults.min_start ?? undefined)}</div>
-      {defaults.data_end && <div className="muted sm">回测数据截止 {defaults.data_end}</div>}
-      {formStrategy ? (
-        <>
-      <div className="field">
-        <span>标的池</span>
-        <div className="chips">
-          {defaults.universe_options.map((s) => (
-            <label key={s} className="chip">
-              <input
-                type="checkbox"
-                checked={form.universe.includes(s)}
-                onChange={(e) => setForm({ ...form, universe: e.target.checked ? [...form.universe, s] : form.universe.filter((x) => x !== s) })}
-              />{" "}
-              {s}
-            </label>
-          ))}
+    <DrawerDialog title="新建回测" closeLabel="关闭" className="drawer bt-drawer" onClose={onClose}>
+      <form onSubmit={handleSubmit} noValidate>
+        <label className="field">
+          <span>策略</span>
+          <select
+            name="strategy"
+            autoFocus
+            value={form.strategy}
+            onChange={(e) => {
+              setForm({ ...form, strategy: e.target.value });
+              setEdits({}); // 改过的参数只属于原策略
+              setInvalidIds(new Set());
+            }}
+          >
+            {defaults.strategies.map((s) => <option key={s}>{s}</option>)}
+          </select>
+        </label>
+        <div className="two">{field("开始", "start", "date", maxEnd, defaults.min_start ?? undefined)}{field("结束", "end", "date", maxEnd, defaults.min_start ?? undefined)}</div>
+        {defaults.data_end && <div className="muted sm">回测数据截止 {defaults.data_end}</div>}
+        {formStrategy ? (
+          <>
+            <fieldset className="field field-set">
+              <legend>标的池</legend>
+              <div className="chips">
+                {defaults.universe_options.map((s) => (
+                  <label key={s} className="chip">
+                    <input
+                      type="checkbox"
+                      name="universe"
+                      value={s}
+                      checked={form.universe.includes(s)}
+                      onChange={(e) => setForm({ ...form, universe: e.target.checked ? [...form.universe, s] : form.universe.filter((x) => x !== s) })}
+                    />{" "}
+                    {s}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="two">{field("避险资产", "safe_asset")}{field("动量回看（交易日）", "lookback", "number")}</div>
+            <div className="two">{field("持有数量 top_k", "top_k", "number")}{field("均线窗口", "sma_window", "number")}</div>
+          </>
+        ) : (
+          <StrategyParams fields={schema.data?.[form.strategy] ?? []} edits={edits} setEdits={setEdits} invalidIds={invalidIds} />
+        )}
+        {field("初始资金（美元）", "cash", "number")}
+        <div className="three">{field("每股佣金", "commission_per_share")}{field("单笔最低佣金", "min_commission")}{field("滑点", "slippage")}</div>
+        <label className="field-check">
+          <input type="checkbox" name="robustness" checked={robust} onChange={(e) => setRobust(e.target.checked)} /> 同时跑稳健性检验
+          <span className="muted sm">（完成后自动排队约 17 个子回测：参数网格、相邻参数、成本 ×0/×2/×3、起点推后；每个约 3 分钟）</span>
+        </label>
+        {errors.length > 0 && (
+          <div ref={errorRef} className="error-box" role="alert" tabIndex={-1}>
+            {errors.map((m) => <div key={m}>{m}</div>)}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+          <button type="submit" className="btn" style={{ flex: 1 }} disabled={busy}>提交到队列</button>
+          <button type="button" className="btn2" onClick={onClose}>取消</button>
         </div>
-      </div>
-      <div className="two">{field("避险资产", "safe_asset")}{field("动量回看（交易日）", "lookback", "number")}</div>
-      <div className="two">{field("持有数量 top_k", "top_k", "number")}{field("均线窗口", "sma_window", "number")}</div>
-        </>
-      ) : (
-        <StrategyParams fields={schema.data?.[form.strategy] ?? []} edits={edits} setEdits={setEdits} />
-      )}
-      {field("初始资金（美元）", "cash", "number")}
-      <div className="three">{field("每股佣金", "commission_per_share")}{field("单笔最低佣金", "min_commission")}{field("滑点", "slippage")}</div>
-      <label className="field-check">
-        <input type="checkbox" checked={robust} onChange={(e) => setRobust(e.target.checked)} /> 同时跑稳健性检验
-        <span className="muted sm">（完成后自动排队约 17 个子回测：参数网格、相邻参数、成本 ×0/×2/×3、起点推后；每个约 3 分钟）</span>
-      </label>
-      {errors.length > 0 && (
-        <div className="error-box">{errors.map((m) => <div key={m}>{m}</div>)}</div>
-      )}
-      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-        <button type="button" className="btn" style={{ flex: 1 }} disabled={busy} onClick={submit}>提交到队列</button>
-        <button type="button" className="btn2" onClick={onClose}>取消</button>
-      </div>
-      <div className="muted sm" style={{ marginTop: 8 }}>这是面板唯一的写操作：只插入一条排队任务，由 backtest-worker 执行。</div>
-    </aside>
+        <div className="muted sm" style={{ marginTop: 8 }}>这是面板唯一的写操作：只插入一条排队任务，由 backtest-worker 执行。</div>
+      </form>
+    </DrawerDialog>
   );
 }
 
-function StrategyParams({ fields, edits, setEdits }: { fields: ParamField[]; edits: Record<string, string>; setEdits: (e: Record<string, string>) => void }) {
+function StrategyParams({
+  fields,
+  edits,
+  setEdits,
+  invalidIds,
+}: {
+  fields: ParamField[];
+  edits: Record<string, string>;
+  setEdits: (e: Record<string, string>) => void;
+  invalidIds: Set<string>;
+}) {
   if (!fields.length) return <div className="muted sm" style={{ margin: "6px 0" }}>加载参数中…</div>;
   const groups = [...new Set(fields.map((f) => f.group ?? ""))];
   const value = (f: ParamField) => edits[fieldId(f)] ?? toText(f.default);
@@ -213,17 +236,27 @@ function StrategyParams({ fields, edits, setEdits }: { fields: ParamField[]; edi
           <summary className="sm"><b>{g ? GROUP_TEXT[g] ?? g : "组合参数"}</b></summary>
           <div className="two">
             {fields.filter((f) => (f.group ?? "") === g).map((f) => {
+              const id = fieldId(f);
               const changed = value(f) !== toText(f.default);
+              const invalid = invalidIds.has(id);
               return (
-                <label key={fieldId(f)} className={`field${changed ? " changed" : ""}`}>
+                <label key={id} className={`field${changed ? " changed" : ""}`}>
                   <span>{f.key}</span>
                   {f.type === "bool" ? (
-                    <select aria-label={fieldId(f)} value={value(f)} onChange={(e) => set(f, e.target.value)}>
+                    <select name={id} aria-label={id} value={value(f)} onChange={(e) => set(f, e.target.value)}>
                       <option value="true">true</option>
                       <option value="false">false</option>
                     </select>
                   ) : (
-                    <input aria-label={fieldId(f)} type={f.type === "int" || f.type === "float" ? "number" : "text"} step={f.type === "float" ? "any" : undefined} value={value(f)} onChange={(e) => set(f, e.target.value)} />
+                    <input
+                      name={id}
+                      aria-label={id}
+                      aria-invalid={invalid || undefined}
+                      type={f.type === "int" || f.type === "float" ? "number" : "text"}
+                      step={f.type === "float" ? "any" : undefined}
+                      value={value(f)}
+                      onChange={(e) => set(f, e.target.value)}
+                    />
                   )}
                 </label>
               );
