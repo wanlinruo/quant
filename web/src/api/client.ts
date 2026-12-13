@@ -49,17 +49,70 @@ async function handle<T>(res: Response): Promise<T> {
   return body as T;
 }
 
+type RequestOptions = { signal?: AbortSignal; timeoutMs?: number };
+
+const DEFAULT_GET_TIMEOUT_MS = 30_000;
+const DEFAULT_POST_TIMEOUT_MS = 60_000;
+
+function createSignal(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal?: AbortSignal; cleanup?: () => void } {
+  const hasTimeout = typeof AbortSignal !== "undefined" && "timeout" in AbortSignal;
+  if (!signal) {
+    return { signal: hasTimeout ? AbortSignal.timeout(timeoutMs) : undefined };
+  }
+  if (hasTimeout && "any" in AbortSignal) {
+    return { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) };
+  }
+  // 缺少 AbortSignal.any 时的兜底：保留调用方取消信号与超时双保障
+  const merged = new AbortController();
+  const onAbort = () => merged.abort(signal.reason);
+  if (signal.aborted) {
+    merged.abort(signal.reason);
+    return { signal: merged.signal };
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    merged.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, timeoutMs);
+  return {
+    signal: merged.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function request<T>(input: string, init: RequestInit | undefined, opts: RequestOptions | undefined, defaultTimeoutMs: number): Promise<T> {
+  const { signal, cleanup } = createSignal(opts?.signal, opts?.timeoutMs ?? defaultTimeoutMs);
+  try {
+    return await handle<T>(await fetch(input, signal ? { ...init, signal } : init));
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      throw new Error("请求超时，请稍后重试", { cause: err });
+    }
+    throw err;
+  } finally {
+    cleanup?.();
+  }
+}
+
 export const api = {
-  async get<T>(path: string, params?: Params): Promise<T> {
-    return handle<T>(await fetch(url(path, params)));
+  async get<T>(path: string, params?: Params, opts?: RequestOptions): Promise<T> {
+    return request<T>(url(path, params), undefined, opts, DEFAULT_GET_TIMEOUT_MS);
   },
-  async post<T>(path: string, body: unknown): Promise<T> {
-    return handle<T>(
-      await fetch(path, {
+  async post<T>(path: string, body: unknown, opts?: RequestOptions): Promise<T> {
+    return request<T>(
+      path,
+      {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
-      }),
+      },
+      opts,
+      DEFAULT_POST_TIMEOUT_MS,
     );
   },
 };

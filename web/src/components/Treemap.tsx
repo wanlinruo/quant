@@ -25,9 +25,9 @@ export function Treemap({ groups, width, height }: { groups: TreeGroup[]; width:
                 <span><b>{c.label}</b>{c.sublabel && cr.w > 52 && cr.h > 34 && <span className="tm-sub">{c.sublabel}</span>}</span>
               ) : null;
               return c.to ? (
-                <Link key={c.key} to={c.to} className="tm-cell" style={style} title={c.title}>{body ?? <span className="sr">{c.label}</span>}</Link>
+                <Link key={c.key} to={c.to} className="tm-cell" style={style} title={c.title} aria-label={c.title}>{body ?? <span className="sr">{c.label}</span>}</Link>
               ) : (
-                <div key={c.key} className="tm-cell" style={style} title={c.title}>{body ?? <span className="sr">{c.label}</span>}</div>
+                <div key={c.key} className="tm-cell" style={style} title={c.title} aria-label={c.title}>{body ?? <span className="sr">{c.label}</span>}</div>
               );
             })}
           </div>

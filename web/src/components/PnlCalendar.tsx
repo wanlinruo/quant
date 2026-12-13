@@ -36,9 +36,11 @@ export function PnlCalendar({ year, month, days, onPrev, onNext }: Props) {
           const v = d?.pnl ?? null;
           const alpha = v === null ? 0 : 0.15 + 0.75 * (Math.abs(v) / maxAbs);
           const bg = v === null ? undefined : v >= 0 ? `rgba(34,197,94,${alpha})` : `rgba(239,68,68,${alpha})`;
+          const label = c ? (v === null ? `${c} 无交易数据` : `${c} 盈亏 ${num(v, 0)}`) : undefined;
           return (
-            <div key={c ?? `pad-${i}`} className="day" style={{ background: bg }} title={v === null ? undefined : num(v, 0)}>
+            <div key={c ?? `pad-${i}`} className="day" style={{ background: bg }} title={v === null ? undefined : num(v, 0)} aria-label={label}>
               {c ? Number(c.slice(8)) : ""}
+              {c && v !== null && <span className="visually-hidden">（盈亏 {num(v, 0)}）</span>}
             </div>
           );
         })}

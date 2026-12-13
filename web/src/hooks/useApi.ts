@@ -25,13 +25,18 @@ export function useApi<T>(path: string | null, params?: Params, refreshMs = 0): 
   useEffect(() => {
     const { path: p, params: q } = args.current;
     if (p === null) return;
-    let alive = true;
+    const controller = new AbortController();
     api
-      .get<T>(p, q)
-      .then((data) => alive && setState({ key, data, error: null }))
-      .catch((e: unknown) => alive && setState({ key, data: null, error: e instanceof Error ? e : new Error(String(e)) }));
+      .get<T>(p, q, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setState({ key, data, error: null });
+      })
+      .catch((e: unknown) => {
+        if (controller.signal.aborted) return;
+        setState({ key, data: null, error: e instanceof Error ? e : new Error(String(e)) });
+      });
     return () => {
-      alive = false;
+      controller.abort();
     };
   }, [key, tick]); // key 已包含 path 与 params
 
