@@ -98,6 +98,7 @@ export function BacktestPage() {
 
   return (
     <div className="page">
+      <h1 className="visually-hidden">策略回测</h1>
       {notice && <div className="pill ok" style={{ alignSelf: "flex-start", padding: "4px 10px" }}>{notice}</div>}
       {dataStatus.data && <DataStatusBar s={dataStatus.data} />}
       <Grid>

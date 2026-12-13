@@ -345,7 +345,7 @@ function EarningsHistory({ p }: { p: StockProfile | null }) {
     <table className="dt compact">
       <thead><tr><th>反应日</th><th className="r">当天涨跌</th></tr></thead>
       <tbody>
-        {[...p.earnings.history].reverse().map((e) => (
+        {p.earnings.history.toReversed().map((e) => (
           <tr key={e.date}><td>{e.date}</td><td className={`r num ${tone(e.move)}`}>{sp(e.move, 1)}</td></tr>
         ))}
       </tbody>

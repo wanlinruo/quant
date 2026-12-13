@@ -145,6 +145,7 @@ export function MarketPage() {
 
   return (
     <div className="page">
+      <h1 className="visually-hidden">市场概览</h1>
       {market.error && <div className="error-box" role="alert">市场概览请求失败：{market.error.message}</div>}
       {m && (m.stale || (m.coverage != null && m.coverage < 0.95)) && (
         <div className="error-box" role="alert">

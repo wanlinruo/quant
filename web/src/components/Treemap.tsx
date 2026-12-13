@@ -6,8 +6,9 @@ export type TreeGroup = { key: string; label: string; cells: TreeCell[] };
 
 /** 按组（如板块）两级布局的矩形树图；格子可点击跳转。 */
 export function Treemap({ groups, width, height }: { groups: TreeGroup[]; width: number; height: number }) {
-  const sorted = [...groups].map((g) => ({ ...g, cells: [...g.cells].sort((a, b) => b.value - a.value) }))
-    .sort((a, b) => sum(b) - sum(a));
+  const sorted = groups
+    .map((g) => ({ ...g, cells: g.cells.toSorted((a, b) => b.value - a.value) }))
+    .toSorted((a, b) => sum(b) - sum(a));
   const outer = squarify(sorted.map(sum), { x: 0, y: 0, w: width, h: height });
   return (
     <div className="treemap" style={{ width: "100%", height, position: "relative" }}>

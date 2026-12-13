@@ -14,6 +14,9 @@ describe("App", () => {
     mockApi({ "/api/meta": [200, mkMeta()] });
     render(<App initialPath="/system" />);
     expect(await screen.findByRole("link", { name: "系统" })).toHaveClass("active");
+    expect(screen.getByRole("link", { name: "跳到主要内容" })).toHaveAttribute("href", "#main-content");
+    expect(screen.getByRole("main")).toHaveAttribute("id", "main-content");
+    expect(screen.getByRole("heading", { level: 1, name: "系统监控" })).toBeInTheDocument();
   });
 
   it("credits TradingView Lightweight Charts in the footer", async () => {
