@@ -404,6 +404,62 @@ class ClosedTradesOut(BaseModel):
     stats: TradeStatsOut
 
 
+# ---- 模拟盘 vs 实盘对比（#144 / #72）----
+
+AccountCompareState = Literal["ready", "no_baseline", "flat_position"]
+CompareStatus = Literal["ready", "no_baseline", "missing_data", "flat_position"]
+
+
+class CompareCurvePoint(BaseModel):
+    date: date
+    paper_nav: float | None = None  # 以首个共同日为 100 归一
+    live_nav: float | None = None
+    paper_nlv: float | None = None
+    live_nlv: float | None = None
+    diff_pct: float | None = None  # (live_nav - paper_nav) / 100
+
+
+class CompareHoldingRow(BaseModel):
+    symbol: str
+    paper_qty: float | None = None
+    live_qty: float | None = None
+    paper_weight: float | None = None
+    live_weight: float | None = None
+    weight_diff: float | None = None  # live_weight - paper_weight
+
+
+class CompareSideFill(BaseModel):
+    status: Literal["filled", "unfilled"]
+    filled_qty: float = 0.0
+    avg_price: float | None = None
+    reference_price: float | None = None
+    slippage: float | None = None
+    commission: float | None = None  # 未成交或费用缺失时为 None，绝不按 0 误报
+
+
+class CompareExecutionRow(BaseModel):
+    trade_date: date
+    strategy: str
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    paper: CompareSideFill
+    live: CompareSideFill
+    price_diff_pct: float | None = None  # (live.avg_price - paper.avg_price) / paper.avg_price
+
+
+class PortfolioCompareOut(BaseModel):
+    status: CompareStatus
+    note: str = ""
+    paper_state: AccountCompareState
+    live_state: AccountCompareState
+    paper_as_of: date | None = None
+    live_as_of: date | None = None
+    common_start: date | None = None
+    curve: list[CompareCurvePoint] = []
+    holdings: list[CompareHoldingRow] = []
+    executions: list[CompareExecutionRow] = []
+
+
 # ---- 个股页（#65）----
 
 
@@ -1153,6 +1209,21 @@ class SysResourcesOut(BaseModel):
     items: list[SysItemOut] = []  # 横幅提示
 
 
+class SysSchedulerOut(BaseModel):
+    mode: Mode
+    service: str
+    role: Literal["full", "account_only"]
+    container_state: str | None = None
+    container_status: str | None = None
+    stale: bool = False
+    trading_enabled: bool = False
+    halt_reason: str | None = None
+    last_job: str | None = None
+    last_job_status: str | None = None
+    last_job_date: date | None = None
+    last_job_finished: datetime | None = None
+
+
 class SystemOverview(BaseModel):
     mode: str
     today: date
@@ -1166,6 +1237,7 @@ class SystemOverview(BaseModel):
     events: list[SysEventOut] = []
     queue: SysQueueOut | None = None
     resources: SysResourcesOut | None = None
+    schedulers: list[SysSchedulerOut] = []
 
 
 class SysAttemptOut(BaseModel):
