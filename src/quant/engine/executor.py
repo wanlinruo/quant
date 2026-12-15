@@ -238,8 +238,10 @@ class Executor:
                 f"{self._session_open:%H:%M}–{self._deadline:%H:%M} ET"
             )
         with Session(self._engine) as s:
-            if not trading_enabled(s):
-                return self._report("halted", "熔断开关关闭（trading_enabled=false），未下单")
+            if not trading_enabled(s, self._mode):
+                return self._report(
+                    "halted", f"熔断开关关闭（trading_enabled:{self._mode}=false），未下单"
+                )
 
         weights, data_as_of = self._load_signal(d)
         violations = check_signal_freshness(data_as_of, d, self._cal)
@@ -437,7 +439,7 @@ class Executor:
         except BrokerError as e:
             # 结果未知：券商可能已经收到订单。不重试，熔断等人工核对
             with Session(self._engine) as s, s.begin():
-                halt_trading(s, f"订单 {req.client_order_id} 提交结果未知：{e}")
+                halt_trading(s, f"订单 {req.client_order_id} 提交结果未知：{e}", self._mode)
             raise ExecutionError(f"{req.client_order_id} 提交结果未知，已熔断：{e}") from e
         self._set_order(req.client_order_id, broker_order_id=order_id)
         w.order_id, w.client_order_id = order_id, req.client_order_id
@@ -589,7 +591,7 @@ class Executor:
 
     def _halt(self, reason: str) -> NoReturn:
         with Session(self._engine) as s, s.begin():
-            halt_trading(s, reason)
+            halt_trading(s, reason, self._mode)
         raise _Halted(reason)
 
     # ---- 持久化 ----

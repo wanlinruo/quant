@@ -499,7 +499,7 @@ def daily_report(ctx: JobContext, d: date) -> str:
         if rec.ok:
             record_snapshot(s, ctx.mode, d, account, positions)
     with Session(ctx.engine) as s:
-        enabled = trading_enabled(s)
+        enabled = trading_enabled(s, ctx.mode)
         previous = s.scalar(
             select(AccountSnapshotRow)
             .where(AccountSnapshotRow.mode == ctx.mode, AccountSnapshotRow.snapshot_date < d)

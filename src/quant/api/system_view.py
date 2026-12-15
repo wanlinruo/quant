@@ -54,6 +54,7 @@ from quant.db.models import (
     PositionSnapshot,
     SystemFlag,
 )
+from quant.engine.reconcile import trading_enabled, trading_enabled_key
 from quant.jobs.daily import JOBS
 from quant.jobs.scheduler import day_plan, execution_plan
 from quant.market.stock_job import METRICS_MAX_AGE
@@ -392,14 +393,14 @@ def _events(s: Session, mode: str, now: datetime) -> list[SysEventOut]:
                 text=f"{a.job_name} {a.trade_date} 第 {a.attempt} 次失败：{msg}",
             )
         )
-    flag = s.get(SystemFlag, "trading_enabled")
+    flag = s.get(SystemFlag, trading_enabled_key(mode))
     if flag is not None and flag.updated_at and flag.updated_at >= since:
         on = flag.value == "true"
         out.append(
             SysEventOut(
                 time=flag.updated_at,
                 level="warn" if not on else "info",
-                text=f"熔断开关改为{'开启' if on else '关闭'}",
+                text=f"[{mode}] 熔断开关改为{'开启' if on else '关闭'}",
             )
         )
     for b in s.scalars(
@@ -494,8 +495,8 @@ def _cards_and_banner(
             )
         elif t.status == "missing":
             items.append(SysItemOut(level="warn", text=f"{t.job} 已过计划时间仍未运行"))
-    flag = s.get(SystemFlag, "trading_enabled")
-    enabled = flag is not None and flag.value == "true"
+    flag = s.get(SystemFlag, trading_enabled_key(mode))
+    enabled = trading_enabled(s, mode)
     if mode in ("paper", "live") and not enabled:
         items.append(
             SysItemOut(
