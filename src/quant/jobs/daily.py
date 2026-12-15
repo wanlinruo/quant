@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 from quant.broker.base import Broker
 from quant.core.calendar import TradingCalendar, get_calendar
 from quant.core.models import format_qty
-from quant.core.settings import Settings
+from quant.core.settings import Settings, TradingMode
 from quant.data.events import live_earnings_path, load_earnings, load_events, sync_live_earnings
 from quant.data.pipeline import DataValidationError, ensure_bars
 from quant.data.providers.base import DataProvider, DataUnavailableError
@@ -120,7 +120,7 @@ class JobContext:
         )
 
     @property
-    def mode(self) -> str:
+    def mode(self) -> TradingMode:
         return self.settings.trading_mode
 
     @property
@@ -405,9 +405,10 @@ def _sync_earnings(
 
 
 def daily_signal(ctx: JobContext, d: date) -> str:
+    owner = ctx.settings.schedule.effective_data_owner(ctx.mode)
     with Session(ctx.engine) as s:
-        if job_status(s, "daily_data", d, ctx.mode) != "success":
-            raise RuntimeError(f"{d} 的 daily_data 未成功，不生成信号")
+        if job_status(s, "daily_data", d, owner) != "success":
+            raise RuntimeError(f"{d} 的 daily_data（mode={owner}）未成功，不生成信号")
     strategy = get_strategy(ctx.strategy_name)
     params = ctx.settings.strategy.params
     for sym in strategy.symbols(params):
@@ -472,6 +473,13 @@ def build_context(ctx: JobContext, d: date) -> Context:
 def daily_execute(ctx: JobContext, d: date) -> str:
     if ctx.broker_factory is None:
         return "sim 模式不连接券商，跳过"
+    if ctx.mode == "live":
+        with Session(ctx.engine) as s:
+            if not trading_enabled(s, "live"):
+                # 保留 Executor.__init__ 对 live 的程序级硬拒绝门禁（#35 / #142）：
+                # 实盘只读影子运行期（trading_enabled:live=false）不实例化 Executor，
+                # 让随后的 daily_report 照常同步实盘净值与持仓快照。
+                return "live 只读影子模式（trading_enabled:live=false），未实例化 Executor、未下单"
     executor = Executor(
         ctx.engine,
         ctx.broker_factory(),
@@ -538,7 +546,15 @@ def daily_report(ctx: JobContext, d: date) -> str:
             f"当日成交 {len(fill_lines)} 笔" + ("：" if fill_lines else ""),
             *fill_lines,
             rec.summary(),
-            f"熔断开关：{'开' if enabled else '关（不下单）'}",
+            (
+                "熔断开关：开"
+                if enabled
+                else (
+                    "熔断开关：关（只读影子模式，不下单）"
+                    if ctx.mode == "live"
+                    else "熔断开关：关（不下单）"
+                )
+            ),
         ]
     )
     level = Level.INFO if rec.ok else Level.ERROR

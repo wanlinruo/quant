@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from quant.core import settings as settings_mod
-from quant.core.settings import ConfigError, load_settings, read_trading_mode
+from quant.core.settings import ConfigError, Settings, load_settings, read_trading_mode
 
 REPO_CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
@@ -151,3 +151,23 @@ def test_fractional_mode_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     s = load_settings(REPO_CONFIGS)
     assert s.executor.allow_fractional is True
     assert s.executor.fractional_scale == 4
+
+
+def test_schedule_role_and_data_owner_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setenv("QUANT_SCHEDULE__ROLE", "account_only")
+    monkeypatch.setenv("QUANT_SCHEDULE__DATA_OWNER_MODE", "paper")
+    s = Settings(broker="tiger")
+    assert s.schedule.role == "account_only"
+    assert s.schedule.effective_data_owner("live") == "paper"
+
+    # account_only 不能把自身设为 data_owner_mode（否则 daily_signal 永久死锁）
+    monkeypatch.setenv("QUANT_SCHEDULE__DATA_OWNER_MODE", "live")
+    with pytest.raises(ConfigError, match="data_owner_mode"):
+        Settings(broker="tiger")
+
+    # paper + account_only 未指定其他 owner 时，默认 owner=paper 等于自身也必须拒绝
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    monkeypatch.delenv("QUANT_SCHEDULE__DATA_OWNER_MODE", raising=False)
+    with pytest.raises(ConfigError, match="data_owner_mode"):
+        Settings(broker="tiger")
