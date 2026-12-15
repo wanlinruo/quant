@@ -412,3 +412,80 @@ class TestFractionalTigerBroker:
         trade.get_contracts = lambda syms: None  # type: ignore[attr-defined]
         with pytest.raises(BrokerError, match="None"):
             b.fractional_support(["NVDA"])
+
+    def test_batch_chunking_for_quotes_and_fractional_support(self) -> None:
+        """超过 20 个代码（含重复）时自动去重并按最多 20 个/批请求合并（#143）。"""
+        syms = [f"S{i:02d}" for i in range(45)] + ["S00", "S01"]
+        contract_batches: list[list[str]] = []
+        delayed_batches: list[list[str]] = []
+        realtime_batches: list[list[str]] = []
+
+        trade = FakeTrade()
+
+        def get_contracts(batch: list[str]) -> list[Any]:
+            contract_batches.append(list(batch))
+            return [NS(symbol=s, support_fractional_share=True) for s in batch]
+
+        trade.get_contracts = get_contracts  # type: ignore[attr-defined]
+
+        class BatchQuote(FakeQuote):
+            def get_stock_delay_briefs(self, batch: list[str]) -> pd.DataFrame:
+                delayed_batches.append(list(batch))
+                return pd.DataFrame(
+                    [
+                        {"symbol": s, "close": 100.0, "time": 1700000000000, "halted": 0}
+                        for s in batch
+                    ]
+                )
+
+            def get_stock_briefs(self, batch: list[str]) -> pd.DataFrame:
+                realtime_batches.append(list(batch))
+                return pd.DataFrame(
+                    [
+                        {
+                            "symbol": s,
+                            "latest_price": 101.0,
+                            "latest_time": 1700000000000,
+                            "bid_price": 100.9,
+                            "ask_price": 101.1,
+                        }
+                        for s in batch
+                    ]
+                )
+
+        quote = BatchQuote()
+
+        b_delayed = TigerBroker("live", LIVE, trade, quote, "delayed", allow_fractional=True)
+        caps = b_delayed.fractional_support(syms)
+        assert [len(x) for x in contract_batches] == [20, 20, 5]
+        assert len(caps) == 45 and all(v is FractionalSupport.SUPPORTED for v in caps.values())
+
+        q_delayed = b_delayed.get_quotes(syms)
+        assert [len(x) for x in delayed_batches] == [20, 20, 5]
+        assert len(q_delayed) == 45 and all(v.delayed for v in q_delayed.values())
+
+        b_rt = TigerBroker("live", LIVE, trade, quote, "realtime", allow_fractional=True)
+        q_rt = b_rt.get_quotes(syms)
+        assert [len(x) for x in realtime_batches] == [20, 20, 5]
+        assert len(q_rt) == 45 and all(not v.delayed for v in q_rt.values())
+
+        # 空列表与某批返回空 DataFrame / None 边界（Codex P2）
+        assert b_delayed.get_quotes([]) == {}
+        assert b_delayed.fractional_support([]) == {}
+
+        class PartialEmptyQuote(FakeQuote):
+            def get_stock_delay_briefs(self, batch: list[str]) -> pd.DataFrame:
+                if batch[0] == "S20":
+                    return pd.DataFrame()
+                return pd.DataFrame(
+                    [
+                        {"symbol": s, "close": 100.0, "time": 1700000000000, "halted": 0}
+                        for s in batch
+                    ]
+                )
+
+        b_partial = TigerBroker(
+            "live", LIVE, trade, PartialEmptyQuote(), "delayed", allow_fractional=True
+        )
+        got = b_partial.get_quotes([f"S{i:02d}" for i in range(25)])
+        assert len(got) == 20 and "S20" not in got and "S00" in got
