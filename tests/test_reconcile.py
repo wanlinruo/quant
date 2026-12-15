@@ -59,8 +59,15 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     eng = create_engine(DB_URL)
     with Session(eng) as s, s.begin():  # 模拟人工打开 paper 开关
         enable_trading(s, "paper")
-    yield eng
-    eng.dispose()
+    try:
+        yield eng
+    finally:
+        with Session(eng) as s, s.begin():
+            for m in ("live", "sim"):
+                flag = s.get(SystemFlag, f"trading_enabled:{m}")
+                if flag is not None:
+                    flag.value = "false"
+        eng.dispose()
 
 
 def _fill(sym: str, side: str, qty: int, when: datetime, mode: str = "paper") -> Fill:
