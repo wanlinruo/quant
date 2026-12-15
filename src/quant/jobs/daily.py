@@ -408,7 +408,7 @@ def daily_signal(ctx: JobContext, d: date) -> str:
     owner = ctx.settings.schedule.effective_data_owner(ctx.mode)
     with Session(ctx.engine) as s:
         if job_status(s, "daily_data", d, owner) != "success":
-            raise RuntimeError(f"{d} 的 daily_data（mode={owner}）未成功，不生成信号")
+            raise RuntimeError(f"{d} 的 daily_data 未成功（mode={owner}），不生成信号")
     strategy = get_strategy(ctx.strategy_name)
     params = ctx.settings.strategy.params
     for sym in strategy.symbols(params):
