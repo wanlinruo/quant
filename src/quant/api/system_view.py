@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from quant.api.schemas import (
+    Mode,
     SysAttemptOut,
     SysBannerOut,
     SysCardOut,
@@ -25,7 +26,9 @@ from quant.api.schemas import (
     SysItemOut,
     SysJobRowOut,
     SysQueueOut,
+    SysResourcesOut,
     SysRiskOut,
+    SysSchedulerOut,
     SysSourceOut,
     SystemOverview,
     SysTodayOut,
@@ -54,7 +57,7 @@ from quant.db.models import (
     PositionSnapshot,
     SystemFlag,
 )
-from quant.engine.reconcile import trading_enabled, trading_enabled_key
+from quant.engine.reconcile import halt_reason, trading_enabled, trading_enabled_key
 from quant.jobs.daily import JOBS
 from quant.jobs.scheduler import day_plan, execution_plan
 from quant.market.stock_job import METRICS_MAX_AGE
@@ -598,6 +601,40 @@ def _cards_and_banner(
     return cards, SysBannerOut(level=level, items=items)
 
 
+_SCHEDULERS: tuple[tuple[Mode, str, Literal["full", "account_only"]], ...] = (
+    ("paper", "scheduler", "full"),
+    ("live", "scheduler-live", "account_only"),
+)
+
+
+def _schedulers(s: Session, res: SysResourcesOut) -> list[SysSchedulerOut]:
+    """汇总双 scheduler（paper / live）的容器状态、独立熔断开关与最近任务（#144 / #72）。"""
+    containers = {c.name: c for c in res.containers}
+    out: list[SysSchedulerOut] = []
+    for m, service, role in _SCHEDULERS:
+        c = containers.get(service)
+        last = s.scalars(
+            select(JobRun).where(JobRun.mode == m).order_by(JobRun.started_at.desc()).limit(1)
+        ).first()
+        out.append(
+            SysSchedulerOut(
+                mode=m,
+                service=service,
+                role=role,
+                container_state=c.state if c is not None else None,
+                container_status=c.status if c is not None else None,
+                stale=c.stale if c is not None else False,
+                trading_enabled=trading_enabled(s, m),
+                halt_reason=halt_reason(s, m),
+                last_job=last.job_name if last is not None else None,
+                last_job_status=last.status if last is not None else None,
+                last_job_date=last.trade_date if last is not None else None,
+                last_job_finished=last.finished_at if last is not None else None,
+            )
+        )
+    return out
+
+
 def overview(
     s: Session | None, mode: str, settings: Settings, cal: TradingCalendar, no_db: str = NO_DB
 ) -> SystemOverview:
@@ -635,6 +672,7 @@ def overview(
         events=_events(s, mode, now),
         queue=_queue(s),
         resources=res,
+        schedulers=_schedulers(s, res),
     )
 
 

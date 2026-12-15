@@ -419,6 +419,43 @@ export interface ClosedTradesOut {
   stats: TradeStatsOut;
 }
 
+export interface CompareCurvePoint {
+  date: string;
+  paper_nav?: number | null;
+  live_nav?: number | null;
+  paper_nlv?: number | null;
+  live_nlv?: number | null;
+  diff_pct?: number | null;
+}
+
+export interface CompareExecutionRow {
+  trade_date: string;
+  strategy: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  paper: CompareSideFill;
+  live: CompareSideFill;
+  price_diff_pct?: number | null;
+}
+
+export interface CompareHoldingRow {
+  symbol: string;
+  paper_qty?: number | null;
+  live_qty?: number | null;
+  paper_weight?: number | null;
+  live_weight?: number | null;
+  weight_diff?: number | null;
+}
+
+export interface CompareSideFill {
+  status: "filled" | "unfilled";
+  filled_qty?: number;
+  avg_price?: number | null;
+  reference_price?: number | null;
+  slippage?: number | null;
+  commission?: number | null;
+}
+
 export interface ContributionRow {
   symbol: string;
   sleeve: "momentum" | "swing" | "both" | "exit" | null;
@@ -690,6 +727,19 @@ export interface PerformanceOut {
 export interface PeriodOut {
   start: string;
   end: string;
+}
+
+export interface PortfolioCompareOut {
+  status: "ready" | "no_baseline" | "missing_data" | "flat_position";
+  note?: string;
+  paper_state: "ready" | "no_baseline" | "flat_position";
+  live_state: "ready" | "no_baseline" | "flat_position";
+  paper_as_of?: string | null;
+  live_as_of?: string | null;
+  common_start?: string | null;
+  curve?: CompareCurvePoint[];
+  holdings?: CompareHoldingRow[];
+  executions?: CompareExecutionRow[];
 }
 
 export interface PortfolioOverview {
@@ -1084,6 +1134,21 @@ export interface SysRiskOut {
   text?: string;
 }
 
+export interface SysSchedulerOut {
+  mode: "sim" | "paper" | "live";
+  service: string;
+  role: "full" | "account_only";
+  container_state?: string | null;
+  container_status?: string | null;
+  stale?: boolean;
+  trading_enabled?: boolean;
+  halt_reason?: string | null;
+  last_job?: string | null;
+  last_job_status?: string | null;
+  last_job_date?: string | null;
+  last_job_finished?: string | null;
+}
+
 export interface SysSourceOut {
   key: string;
   label: string;
@@ -1122,6 +1187,7 @@ export interface SystemOverview {
   events?: SysEventOut[];
   queue?: SysQueueOut | null;
   resources?: SysResourcesOut | null;
+  schedulers?: SysSchedulerOut[];
 }
 
 export interface TechnicalsOut {
