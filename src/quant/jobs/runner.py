@@ -35,6 +35,20 @@ Quiet = tuple[type[BaseException], ...]
 
 ERROR_SUMMARY_LEN = 500
 
+# 任务职责白名单（#142）：
+# - 共享数据任务会写共享 Parquet / 市场 JSON 文件，跨 mode 共用一把 advisory lock；
+# - 账户任务仅读写本 mode 的数据库记录与券商账户，按 mode 隔离锁。
+SHARED_DATA_JOBS: frozenset[str] = frozenset(
+    {"daily_data", "market_data", "market_extras", "stock_data"}
+)
+ACCOUNT_JOBS: frozenset[str] = frozenset({"daily_signal", "daily_execute", "daily_report"})
+
+
+def lock_key_name(name: str, day: date, mode: str) -> str:
+    """共享数据任务按资源/任务/日期加锁（不含 mode）；账户任务按 mode 隔离加锁。"""
+    scope = "shared" if name in SHARED_DATA_JOBS else mode
+    return f"quant:{scope}:{name}:{day.isoformat()}"
+
 
 def job_status(session: Session, name: str, day: date, mode: str) -> str | None:
     return session.scalar(
@@ -52,7 +66,7 @@ def _run_row(s: Session, mode: str, name: str, day: date) -> JobRun | None:
 
 @contextmanager
 def job_lock(engine: Engine, name: str, day: date, mode: str) -> Iterator[bool]:
-    key = zlib.crc32(f"quant:{mode}:{name}:{day.isoformat()}".encode())
+    key = zlib.crc32(lock_key_name(name, day, mode).encode())
     with engine.connect() as conn:
         got = bool(conn.scalar(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}))
         conn.commit()
@@ -117,7 +131,7 @@ def run_job(
                     f"{err}\n{traceback.format_exc(limit=8)}")  # fmt: skip
             if not isinstance(e, quiet):
                 try:
-                    notifier.send(f"任务失败 {name} {day}", err, Level.ERROR)
+                    notifier.send(f"[{mode}] 任务失败 {name} {day}", err, Level.ERROR)
                 except Exception:
                     log.exception("发送通知失败")
             return "failed"

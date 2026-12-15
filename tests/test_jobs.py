@@ -148,8 +148,15 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     eng = create_engine(DB_URL)
     with Session(eng) as s, s.begin():
         s.get(SystemFlag, "trading_enabled:paper").value = "true"  # type: ignore[union-attr]
-    yield eng
-    eng.dispose()
+    try:
+        yield eng
+    finally:
+        with Session(eng) as s, s.begin():
+            for m in ("live", "sim"):
+                flag = s.get(SystemFlag, f"trading_enabled:{m}")
+                if flag is not None:
+                    flag.value = "false"
+        eng.dispose()
 
 
 def make_ctx(engine: Engine, tmp_path: Path, **kw: object) -> JobContext:
@@ -982,3 +989,127 @@ class TestModeAndAttempts:
         bodies = [body for _, body, _ in ctx.notifier.sent]  # type: ignore[attr-defined]
         warned = [b for b in bodies if "财报日" in b]
         assert warned and all("SPY" not in b for b in warned)
+
+    def test_account_only_live_signal_depends_on_paper_data_owner(
+        self, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """live(account_only) 的 daily_signal 与 Scheduler._ready 统一依赖 paper 的 daily_data。"""
+        paper_ctx = make_ctx(engine, tmp_path)
+        monkeypatch.setenv("TRADING_MODE", "live")
+        live_settings = Settings(
+            broker="tiger",
+            data_dir=tmp_path,
+            schedule={"role": "account_only", "data_owner_mode": "paper"},
+            risk={"symbol_whitelist": list(DRIFT), "max_order_usd": "1200"},
+        )
+        live_ctx = JobContext(
+            live_settings,
+            engine,
+            notifier=Notes(),
+            store=ParquetStore(tmp_path),
+            provider=SeriesProvider(),
+        )
+        sched = Scheduler(live_ctx)
+
+        # paper daily_data 尚未成功：live 不可就绪且直接调用报错
+        assert not sched._ready("daily_signal", DAY)
+        with pytest.raises(RuntimeError, match="mode=paper"):
+            daily_signal(live_ctx, DAY)
+
+        # paper daily_data 成功后：live 就绪并生成隔离的 live 信号
+        assert (
+            run_job(engine, "daily_data", DAY, lambda: daily_data(paper_ctx, DAY),
+                    paper_ctx.notifier, mode="paper") == "success"
+        )  # fmt: skip
+        assert sched._ready("daily_signal", DAY)
+        daily_signal(live_ctx, DAY)
+        with Session(engine) as s:
+            live_sig = s.scalar(
+                select(Signal).where(Signal.mode == "live", Signal.signal_date == DAY)
+            )
+        assert live_sig is not None and live_sig.target_weights
+
+    def test_live_daily_execute_shadow_and_hard_gate(
+        self, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """live 影子期不实例化 Executor 也不调 broker_factory；开启开关后仍被 Executor 硬拒绝。"""
+        from quant.core.safety import OrderNotAllowedError
+
+        monkeypatch.setenv("TRADING_MODE", "live")
+        live_settings = Settings(
+            broker="tiger",
+            data_dir=tmp_path,
+            schedule={"role": "account_only", "data_owner_mode": "paper"},
+            risk={"symbol_whitelist": list(DRIFT), "max_order_usd": "1200"},
+        )
+        called = False
+
+        def fail_factory() -> object:
+            nonlocal called
+            called = True
+            return FakeBroker(Clock(), "3000", {})
+
+        live_ctx = JobContext(
+            live_settings,
+            engine,
+            notifier=Notes(),
+            store=ParquetStore(tmp_path),
+            provider=SeriesProvider(),
+            broker_factory=fail_factory,  # type: ignore[arg-type]
+        )
+
+        # trading_enabled:live 默认为 false：纯只读影子跳过，不调用 broker_factory
+        msg = daily.daily_execute(live_ctx, NEXT)
+        assert "只读影子模式" in msg and not called
+
+        # 即使人工开启 trading_enabled:live=true，Executor.__init__ 硬门禁依然拦截
+        with Session(engine) as s, s.begin():
+            s.get(SystemFlag, "trading_enabled:live").value = "true"  # type: ignore[union-attr]
+        with pytest.raises(OrderNotAllowedError):
+            daily.daily_execute(live_ctx, NEXT)
+
+    def test_run_job_failure_alert_includes_mode_prefix(self, engine: Engine) -> None:
+        n = Notes()
+
+        def boom() -> str:
+            raise RuntimeError("boom")
+
+        assert run_job(engine, "daily_signal", DAY, boom, n, mode="live") == "failed"
+        assert n.sent and n.sent[-1][0].startswith("[live] 任务失败 daily_signal")
+
+
+def test_account_only_plan_excludes_all_shared_data_jobs() -> None:
+    from quant.jobs.runner import ACCOUNT_JOBS, SHARED_DATA_JOBS, lock_key_name
+
+    assert SHARED_DATA_JOBS.isdisjoint(ACCOUNT_JOBS)
+    assert set(daily.JOBS) == SHARED_DATA_JOBS | ACCOUNT_JOBS
+
+    cal = get_calendar()
+    sched = ScheduleSettings(role="account_only", data_owner_mode="paper")
+    # 常规交易日仅含账户任务
+    names = {name for name, _ in day_plan(DAY, sched, cal)}
+    assert names == ACCOUNT_JOBS
+    assert names.isdisjoint(SHARED_DATA_JOBS)
+    # 周六跨日执行清单也不含 market_data
+    sat = date(2026, 10, 31)
+    assert execution_plan(sat, sched, cal) == []
+
+    # 共享数据任务跨 mode 共用同一锁键；账户任务按 mode 隔离
+    for job in SHARED_DATA_JOBS:
+        assert lock_key_name(job, DAY, "paper") == lock_key_name(job, DAY, "live")
+        assert ":shared:" in lock_key_name(job, DAY, "live")
+    for job in ACCOUNT_JOBS:
+        assert lock_key_name(job, DAY, "paper") != lock_key_name(job, DAY, "live")
+
+
+def test_compose_scheduler_live_guardrails() -> None:
+    import yaml
+
+    compose = yaml.safe_load((Path(REPO) / "compose.yml").read_text(encoding="utf-8"))
+    svc = compose["services"]["scheduler-live"]
+    assert svc["profiles"] == ["live"]
+    env = svc["environment"]
+    assert env["TRADING_MODE"] == "live"
+    assert env["QUANT_SCHEDULE__ROLE"] == "account_only"
+    assert env["QUANT_SCHEDULE__DATA_OWNER_MODE"] == "paper"
+    assert "parquet:/data/parquet:ro" in svc["volumes"]
