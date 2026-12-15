@@ -171,3 +171,25 @@ def test_schedule_role_and_data_owner_validation(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("QUANT_SCHEDULE__DATA_OWNER_MODE", raising=False)
     with pytest.raises(ConfigError, match="data_owner_mode"):
         Settings(broker="tiger")
+
+
+def test_live_yaml_3000_usd_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """live.yaml 定稿校验（#143）：$3,000 起步 + 碎股 + account_only + combo。"""
+    from decimal import Decimal
+
+    from quant.core import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "is_dev_machine", lambda: False)
+    monkeypatch.setenv("TRADING_MODE", "live")
+    s = load_settings(REPO_CONFIGS)
+    assert s.trading_mode == "live"
+    assert s.broker == "tiger"
+    assert s.strategy.name == "combo"
+    assert s.schedule.role == "account_only"
+    assert s.schedule.effective_data_owner("live") == "paper"
+    assert s.executor.allow_fractional is True
+    assert s.executor.fractional_scale == 4
+    assert s.risk.max_order_usd == Decimal("1200")
+    assert s.risk.max_symbol_weight == 0.3
+    assert s.risk.universe_whitelist == "sp500"
+    assert "QQQ" in s.risk.symbol_whitelist and "SPY" in s.risk.symbol_whitelist

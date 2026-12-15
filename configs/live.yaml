@@ -1,9 +1,34 @@
-# TRADING_MODE=live：老虎实盘，只在服务器上使用，切换前需要用户明确确认（PROJECT_PLAN Phase 5）
+# TRADING_MODE=live：老虎实盘，只在服务器上使用（#35、#143）
+# 注意：本配置仅用于实盘通道与只读影子运行准备；
+# 在 #34 连续 20 日达标且用户书面授权前，保持 trading_enabled:live=false 且保留 Executor 硬门禁。
 broker: tiger
 
-# risk.max_order_usd 未配置时执行器拒绝下单；切换实盘前（Phase 5）与用户确认后填写
+# 与 paper 的 scheduler 并行：仅运行本账户交易链，共享日线由 paper 负责（#142）
+schedule:
+  role: account_only
+  data_owner_mode: paper
+  daily_signal: "17:02"
 
-# 服务器 IP 被 Yahoo 限流：老虎日线 + 老虎分红计算复权价，新浪抽样比对（#41）
+# 起步资金 3,000 美元（用户 2026-12-16 确认）：开启碎股下单（#134、docs/research/2026-10-31-small-capital.md）
+executor:
+  allow_fractional: true
+  fractional_scale: 4
+
+risk:
+  # 起步 3,000 美元 × 单只 30% 上限 = 900 美元，留约 33% 净值波动缓冲，同时拦截异常大单
+  max_order_usd: "1200"
+  # 组合策略固定标的 = V2 仓（七姐妹 + MU）+ QQQ + 基准 SPY
+  symbol_whitelist: [AAPL, MSFT, NVDA, GOOGL, AMZN, META, TSLA, MU, QQQ, SPY]
+  # 动量仓：白名单另加近 62 天内的标普 500 成分股
+  universe_whitelist: sp500
+  max_symbol_weight: 0.3
+
+# 服务器 IP 被 Yahoo 限流：与 paper.yaml 同源（account_only 不主动拉取，仅作口径一致）
 data:
   primary: tiger
   secondary: sina
+  universe: sina
+
+# 组合策略：40% 动量选股 + 60% 七姐妹 V2 + QQQ 波动率择时
+strategy:
+  name: combo

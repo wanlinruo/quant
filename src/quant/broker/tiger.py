@@ -62,6 +62,13 @@ _STATE = {
     "EXPIRED": OrderState.EXPIRED,
 }
 _CENT = Decimal("0.01")
+_BATCH_SIZE = 20  # 老虎合约与行情批量接口单次请求上限保护（#143）
+
+
+def _chunks(symbols: list[str], size: int = _BATCH_SIZE) -> list[list[str]]:
+    """去重保序后按每批最多 size 个代码切分。"""
+    unique = list(dict.fromkeys(symbols))
+    return [unique[i : i + size] for i in range(0, len(unique), size)]
 
 
 class BrokerError(RuntimeError):
@@ -288,10 +295,13 @@ class TigerBroker(Broker):
     def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
         if not symbols:
             return {}
-        contracts = self._call("查询合约碎股能力", self._trade.get_contracts, symbols)
-        if contracts is None:
-            raise BrokerError("老虎查询合约返回 None，无法确认碎股支持能力")
-        by_sym = {getattr(c, "symbol", None): c for c in contracts}
+        by_sym: dict[str | None, Any] = {}
+        for batch in _chunks(symbols):
+            contracts = self._call("查询合约碎股能力", self._trade.get_contracts, batch)
+            if contracts is None:
+                raise BrokerError("老虎查询合约返回 None，无法确认碎股支持能力")
+            for c in contracts:
+                by_sym[getattr(c, "symbol", None)] = c
         out: dict[str, FractionalSupport] = {}
         for s in symbols:
             c = by_sym.get(s)
@@ -309,30 +319,35 @@ class TigerBroker(Broker):
     def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
         if not symbols:
             return {}
+        out: dict[str, Quote] = {}
         if self._quote_source == "realtime":
-            df = self._call("查询实时行情", self._quote.get_stock_briefs, symbols)
-            out = {}
-            for _, r in df.iterrows():
-                bid, ask = r.get("bid_price"), r.get("ask_price")
-                out[r["symbol"]] = Quote(
-                    symbol=r["symbol"],
-                    last=_dec(r["latest_price"]),
-                    timestamp=_ms_to_dt(r.get("latest_time")),
-                    bid=_dec(bid) if bid and bid > 0 else None,
-                    ask=_dec(ask) if ask and ask > 0 else None,
-                )
+            for batch in _chunks(symbols):
+                df = self._call("查询实时行情", self._quote.get_stock_briefs, batch)
+                if df is None or df.empty:
+                    continue
+                for _, r in df.iterrows():
+                    bid, ask = r.get("bid_price"), r.get("ask_price")
+                    out[r["symbol"]] = Quote(
+                        symbol=r["symbol"],
+                        last=_dec(r["latest_price"]),
+                        timestamp=_ms_to_dt(r.get("latest_time")),
+                        bid=_dec(bid) if bid and bid > 0 else None,
+                        ask=_dec(ask) if ask and ask > 0 else None,
+                    )
             return out
-        df = self._call("查询延迟行情", self._quote.get_stock_delay_briefs, symbols)
-        return {
-            r["symbol"]: Quote(
-                symbol=r["symbol"],
-                last=_dec(r["close"]),
-                timestamp=_ms_to_dt(r.get("time")),
-                delayed=True,
-            )
-            for _, r in df.iterrows()
-            if r.get("close") and r["close"] > 0 and not r.get("halted")
-        }
+        for batch in _chunks(symbols):
+            df = self._call("查询延迟行情", self._quote.get_stock_delay_briefs, batch)
+            if df is None or df.empty:
+                continue
+            for _, r in df.iterrows():
+                if r.get("close") and r["close"] > 0 and not r.get("halted"):
+                    out[r["symbol"]] = Quote(
+                        symbol=r["symbol"],
+                        last=_dec(r["close"]),
+                        timestamp=_ms_to_dt(r.get("time")),
+                        delayed=True,
+                    )
+        return out
 
     # ---- 订单 ----
 
