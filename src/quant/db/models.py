@@ -304,7 +304,7 @@ class BacktestDaily(Base):
 
 
 class SystemFlag(Base):
-    """系统开关，如 trading_enabled（熔断开关，PROJECT_PLAN 6.4）。面板只读。"""
+    """系统开关，按 mode 隔离（如 trading_enabled:{mode}、halt_reason:{mode}，#141）。面板只读。"""
 
     __tablename__ = "system_flags"
 

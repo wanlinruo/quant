@@ -23,7 +23,7 @@ from quant.core.safety import OrderNotAllowedError
 from quant.core.settings import Settings
 from quant.db.models import Fill, Order, PositionSnapshot, Signal, SystemFlag
 from quant.engine.executor import ExecutionError, Executor
-from quant.engine.reconcile import expected_positions, trading_enabled
+from quant.engine.reconcile import enable_trading, expected_positions, trading_enabled
 from quant.notify.base import Level
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,7 +58,7 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     command.upgrade(cfg, "head")
     eng = create_engine(DB_URL)
     with Session(eng) as s, s.begin():
-        s.get(SystemFlag, "trading_enabled").value = "true"  # type: ignore[union-attr]
+        enable_trading(s, "paper")
         # 前一交易日：持有 SPY 160 股；信号切换到 QQQ
         s.add(PositionSnapshot(snapshot_date=PREV, mode="paper", symbol="SPY", qty=160,
                                avg_cost=D("550"), market_value=D("96000")))  # fmt: skip
@@ -95,9 +95,9 @@ def orders(engine: Engine) -> list[Order]:
         return list(s.scalars(select(Order).order_by(Order.id)))
 
 
-def halted(engine: Engine) -> bool:
+def halted(engine: Engine, mode: str = "paper") -> bool:
     with Session(engine) as s:
-        return not trading_enabled(s)
+        return not trading_enabled(s, mode)
 
 
 # ---- 正常流程 ----
@@ -228,7 +228,9 @@ def test_live_mode_refused(engine: Engine, broker: FakeBroker, clock: Clock,
 
 def test_breaker_off(engine: Engine, broker: FakeBroker, clock: Clock) -> None:
     with Session(engine) as s, s.begin():
-        s.get(SystemFlag, "trading_enabled").value = "false"  # type: ignore[union-attr]
+        s.get(SystemFlag, "trading_enabled:paper").value = "false"  # type: ignore[union-attr]
+        # 开启 live 也不得影响 paper 的熔断判断
+        s.get(SystemFlag, "trading_enabled:live").value = "true"  # type: ignore[union-attr]
     notes = Notes()
     assert make(engine, broker, clock, notes).run(DAY).status == "halted"
     assert broker.placed == [] and notes.sent[-1][2] is Level.ERROR

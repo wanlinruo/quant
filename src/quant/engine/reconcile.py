@@ -21,12 +21,28 @@ from sqlalchemy.orm import Session
 
 from quant.broker.base import Broker
 from quant.core.models import AccountSnapshot, Position, check_shares, format_qty
+from quant.core.settings import TRADING_MODES
 from quant.db.models import AccountSnapshotRow, Fill, PositionSnapshot, SystemFlag
 
 ET = ZoneInfo("America/New_York")
 TRADING_ENABLED = "trading_enabled"
 HALT_REASON = "halt_reason"
 _ZERO = Decimal(0)
+
+
+def flag_key(base: str, mode: str) -> str:
+    """按交易模式生成 system_flags 键名；拒绝未知模式。"""
+    if mode not in TRADING_MODES:
+        raise ValueError(f"未知交易模式：{mode!r}")
+    return f"{base}:{mode}"
+
+
+def trading_enabled_key(mode: str) -> str:
+    return flag_key(TRADING_ENABLED, mode)
+
+
+def halt_reason_key(mode: str) -> str:
+    return flag_key(HALT_REASON, mode)
 
 
 @dataclass(frozen=True)
@@ -104,29 +120,36 @@ def _set_flag(session: Session, key: str, value: str) -> None:
     )
 
 
-def halt_trading(session: Session, reason: str) -> None:
-    """关闭熔断开关并记录原因（只会让系统更保守）。"""
-    _set_flag(session, TRADING_ENABLED, "false")
-    _set_flag(session, HALT_REASON, f"{datetime.now(UTC):%Y-%m-%d %H:%M}Z {reason}"[:256])
+def halt_trading(session: Session, reason: str, mode: str) -> None:
+    """关闭指定模式的熔断开关并记录原因（只会让系统更保守）。"""
+    _set_flag(session, trading_enabled_key(mode), "false")
+    _set_flag(session, halt_reason_key(mode), f"{datetime.now(UTC):%Y-%m-%d %H:%M}Z {reason}"[:256])
 
 
-def enable_trading(session: Session) -> None:
-    """人工开启交易（只由 quant trading enable --yes 调用，自动流程不得调用）。"""
-    _set_flag(session, TRADING_ENABLED, "true")
+def enable_trading(session: Session, mode: str) -> None:
+    """人工开启指定模式的交易（只由 quant trading enable --yes 调用，自动流程不得调用）。"""
+    _set_flag(session, trading_enabled_key(mode), "true")
 
 
-def trading_enabled(session: Session) -> bool:
-    flag = session.get(SystemFlag, TRADING_ENABLED)
+def trading_enabled(session: Session, mode: str) -> bool:
+    """查询指定模式的熔断开关；缺失或非 'true' 一律 fail-closed 返回 False，不回退旧全局 key。"""
+    flag = session.get(SystemFlag, trading_enabled_key(mode))
     return flag is not None and flag.value == "true"
 
 
+def halt_reason(session: Session, mode: str) -> str | None:
+    """查询指定模式的上次熔断原因；缺失返回 None。"""
+    flag = session.get(SystemFlag, halt_reason_key(mode))
+    return flag.value if flag is not None else None
+
+
 def reconcile(session: Session, broker: Broker, mode: str) -> ReconcileResult:
-    """对账；不一致时关闭熔断开关。调用方负责提交事务并告警。"""
+    """对账；不一致时关闭该模式的熔断开关。调用方负责提交事务并告警。"""
     expected = expected_positions(session, mode)
     actual = {s: p.qty for s, p in broker.get_positions().items()}
     result = ReconcileResult(expected, actual, compare(expected, actual))
     if not result.ok:
-        halt_trading(session, result.summary())
+        halt_trading(session, result.summary(), mode)
     return result
 
 

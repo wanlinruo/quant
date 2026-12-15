@@ -147,7 +147,7 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     command.upgrade(cfg, "head")
     eng = create_engine(DB_URL)
     with Session(eng) as s, s.begin():
-        s.get(SystemFlag, "trading_enabled").value = "true"  # type: ignore[union-attr]
+        s.get(SystemFlag, "trading_enabled:paper").value = "true"  # type: ignore[union-attr]
     yield eng
     eng.dispose()
 

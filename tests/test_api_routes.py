@@ -256,7 +256,10 @@ def test_system_endpoints_with_data(client_db: TestClient) -> None:
         "done": 0,
         "failed": 1,
     }
-    assert client_db.get("/api/system/flags").json()["trading_enabled"] == "false"
+    flags = client_db.get("/api/system/flags").json()
+    assert flags["trading_enabled:paper"] == "false"
+    assert flags["trading_enabled:live"] == "false"
+    assert "trading_enabled" not in flags
     jobs = {j["job_name"] for j in client_db.get("/api/system/jobs").json()}
     assert jobs == {"daily_data", "daily_signal"}
     paper = client_db.get("/api/system/jobs", params={"mode": "paper"}).json()
