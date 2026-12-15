@@ -458,6 +458,7 @@ def test_fractional_capability_frozen_and_unknown_halts(
 ) -> None:
     monkeypatch.setenv("TRADING_MODE", "sim")
     with Session(engine) as s, s.begin():
+        enable_trading(s, "sim")
         s.query(PositionSnapshot).delete()
         s.query(Signal).delete()
         s.add(
@@ -513,7 +514,7 @@ def test_fractional_capability_frozen_and_unknown_halts(
     report2 = Executor(engine, b2, cfg, Notes(), STRATEGY, now=clock.now, sleep=clock.sleep).run(
         DAY
     )
-    assert report2.status == "halted" and halted(engine)
+    assert report2.status == "halted" and halted(engine, "sim") and not halted(engine, "paper")
     assert b2.placed == []
 
 
@@ -528,6 +529,7 @@ def test_fractional_dust_non_closing_vs_closing(
     )
     # 非清仓买单部分成交后剩 0.0001 股（~$0.05 < $1）：停止重挂、记备注、不报错
     with Session(engine) as s, s.begin():
+        enable_trading(s, "sim")
         s.query(PositionSnapshot).delete()
         s.query(Signal).delete()
         s.add(
