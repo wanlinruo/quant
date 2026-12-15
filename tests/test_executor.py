@@ -71,6 +71,10 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
             s.query(Fill).delete()
             s.query(Order).delete()
             s.query(PositionSnapshot).delete()
+            for m in ("live", "sim"):
+                flag = s.get(SystemFlag, f"trading_enabled:{m}")
+                if flag is not None:
+                    flag.value = "false"
         eng.dispose()
 
 
