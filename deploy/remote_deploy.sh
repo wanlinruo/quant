@@ -21,10 +21,18 @@ C=(docker compose -f compose.yml -f compose.server.yml)
 "${C[@]}" pull --quiet
 "${C[@]}" up -d --wait postgres
 "${C[@]}" run --rm --no-deps dashboard alembic upgrade head
-if [[ -n "$("${C[@]}" ps -q scheduler 2>/dev/null)" ]]; then
-  echo "停止 scheduler：如有任务在跑会等它结束（最多 20 分钟）……"
-  "${C[@]}" stop scheduler
-  echo "scheduler 已停止"
+# 一次停止正在运行的调度器，让两者共用等待窗口。查询失败时中止部署。
+running=$("${C[@]}" ps --services --status running)
+schedulers=()
+while IFS= read -r service; do
+  case "$service" in
+    scheduler|scheduler-live) schedulers+=("$service") ;;
+  esac
+done <<< "$running"
+if (( ${#schedulers[@]} )); then
+  echo "等待 ${schedulers[*]} 完成当前任务（各最多 20 分钟）……"
+  "${C[@]}" stop "${schedulers[@]}"
+  echo "${schedulers[*]} 已停止"
 fi
 "${C[@]}" up -d --remove-orphans --wait
 docker image prune -f >/dev/null
