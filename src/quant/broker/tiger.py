@@ -65,6 +65,15 @@ _CENT = Decimal("0.01")
 _BATCH_SIZE = 20  # 老虎合约与行情批量接口单次请求上限保护（#143）
 
 
+def _matches_us_stock(contract: Any, symbol: str) -> bool:
+    return (
+        getattr(contract, "symbol", None) == symbol
+        and getattr(contract, "market", None) == "US"
+        and getattr(contract, "currency", None) == "USD"
+        and getattr(contract, "sec_type", None) == "STK"
+    )
+
+
 def _chunks(symbols: list[str], size: int = _BATCH_SIZE) -> list[list[str]]:
     """去重保序后按每批最多 size 个代码切分。"""
     unique = list(dict.fromkeys(symbols))
@@ -293,6 +302,8 @@ class TigerBroker(Broker):
         return out
 
     def fractional_support(self, symbols: list[str]) -> dict[str, FractionalSupport]:
+        from tigeropen.common.consts import Currency, SecurityType
+
         if not symbols:
             return {}
         by_sym: dict[str | None, Any] = {}
@@ -303,9 +314,20 @@ class TigerBroker(Broker):
             for c in contracts:
                 by_sym[getattr(c, "symbol", None)] = c
         out: dict[str, FractionalSupport] = {}
-        for s in symbols:
+        for s in dict.fromkeys(symbols):
             c = by_sym.get(s)
-            flag = getattr(c, "support_fractional_share", None) if c is not None else None
+            flag = getattr(c, "support_fractional_share", None)
+            # #147：批量合约可能缺少碎股标记，仅对已匹配的美股补查单份合约。
+            if flag is None and _matches_us_stock(c, s):
+                detail = self._call(
+                    "查询单份合约碎股能力",
+                    self._trade.get_contract,
+                    s,
+                    sec_type=SecurityType.STK,
+                    currency=Currency.USD,
+                )
+                if _matches_us_stock(detail, s):
+                    flag = getattr(detail, "support_fractional_share", None)
             if flag is True:
                 out[s] = FractionalSupport.SUPPORTED
             elif flag is False:
