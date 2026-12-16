@@ -108,6 +108,9 @@ def db_client(
             yield eng, client
     finally:
         with Session(eng) as s, s.begin():
+            s.query(Fill).delete()
+            s.query(Order).delete()
+            s.query(PositionSnapshot).delete()
             for m in ("sim", "paper", "live"):
                 flag = s.get(SystemFlag, f"trading_enabled:{m}")
                 if flag is not None:
