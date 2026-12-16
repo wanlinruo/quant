@@ -36,8 +36,9 @@ from quant.api.schemas import (
 )
 from quant.core.settings import CostSettings, ExecutorSettings
 from quant.data.store import ParquetStore, is_valid_symbol
-from quant.db.models import AccountSnapshotRow, JobRun, Order, PositionSnapshot, Signal, SystemFlag
+from quant.db.models import AccountSnapshotRow, JobRun, Order, PositionSnapshot, Signal
 from quant.db.models import Fill as FillRow
+from quant.engine.reconcile import trading_enabled
 from quant.strategies import STRATEGIES, get_strategy
 from quant.strategies.events import EventCalendar
 
@@ -234,7 +235,7 @@ def overview(s: Session, mode: Mode, stores: Stores, events: EventCalendar) -> P
             nxt = events.next_earnings(r.symbol, as_of)
             if nxt is not None and nxt <= horizon:
                 soon.append(r.symbol)
-    flag = s.get(SystemFlag, "trading_enabled")
+    enabled = trading_enabled(s, mode)
     report = s.scalars(
         select(JobRun.status)
         .where(JobRun.mode == mode, JobRun.job_name == "daily_report")
@@ -253,9 +254,7 @@ def overview(s: Session, mode: Mode, stores: Stores, events: EventCalendar) -> P
         timing=timing,
         allocation=_allocation(held, netliq, acct, det, target) if netliq and acct else [],
         earnings_next_week=soon,
-        reconcile=ReconcileOut(
-            trading_enabled=flag is not None and flag.value == "true", last_report_status=report
-        ),
+        reconcile=ReconcileOut(trading_enabled=enabled, last_report_status=report),
     )
 
 

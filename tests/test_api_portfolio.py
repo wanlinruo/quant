@@ -226,3 +226,16 @@ def test_signals_latest_by_mode(client: TestClient) -> None:
     assert len(paper) == 1 and paper[0]["detail"]["top_n"] == 10
     assert paper[0]["mode"] == "paper"
     assert client.get("/api/signals/latest", params={"mode": "live"}).json() == []
+
+
+def test_overview_trading_enabled_isolated_by_mode(client: TestClient, db_url: str) -> None:
+    from quant.engine.reconcile import enable_trading
+
+    eng = create_engine(db_url)
+    try:
+        with Session(eng) as s, s.begin():
+            enable_trading(s, "paper")
+        assert client.get("/api/portfolio/paper/overview").json()["reconcile"]["trading_enabled"]
+        assert not client.get("/api/portfolio/live/overview").json()["reconcile"]["trading_enabled"]
+    finally:
+        eng.dispose()

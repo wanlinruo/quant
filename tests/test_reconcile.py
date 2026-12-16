@@ -16,7 +16,11 @@ from quant.core.models import AccountSnapshot, Position
 from quant.db.models import Fill, PositionSnapshot, SystemFlag
 from quant.engine.reconcile import (
     compare,
+    enable_trading,
     expected_positions,
+    flag_key,
+    halt_reason,
+    halt_trading,
     reconcile,
     record_snapshot,
     trading_enabled,
@@ -53,10 +57,17 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     command.downgrade(cfg, "base")
     command.upgrade(cfg, "head")
     eng = create_engine(DB_URL)
-    with Session(eng) as s, s.begin():  # 模拟人工打开开关
-        s.get(SystemFlag, "trading_enabled").value = "true"  # type: ignore[union-attr]
-    yield eng
-    eng.dispose()
+    with Session(eng) as s, s.begin():  # 模拟人工打开 paper 开关
+        enable_trading(s, "paper")
+    try:
+        yield eng
+    finally:
+        with Session(eng) as s, s.begin():
+            for m in ("live", "sim"):
+                flag = s.get(SystemFlag, f"trading_enabled:{m}")
+                if flag is not None:
+                    flag.value = "false"
+        eng.dispose()
 
 
 def _fill(sym: str, side: str, qty: int, when: datetime, mode: str = "paper") -> Fill:
@@ -90,7 +101,8 @@ def test_consistent_keeps_trading_enabled(engine: Engine) -> None:
         r = reconcile(s, FakeBroker({"SPY": 10}), "paper")
         assert r.ok and r.summary() == "对账一致"
     with Session(engine) as s:
-        assert trading_enabled(s)
+        assert trading_enabled(s, "paper")
+        assert not trading_enabled(s, "live")
 
 
 @pytest.mark.db
@@ -104,9 +116,56 @@ def test_mismatch_halts_trading(engine: Engine) -> None:
         assert not r.ok
         assert "GLD: 本地 0 股，券商 5 股" in r.summary()
     with Session(engine) as s:
-        assert not trading_enabled(s)
-        reason = s.get(SystemFlag, "halt_reason")
-        assert reason is not None and "GLD" in reason.value
+        assert not trading_enabled(s, "paper")
+        reason = halt_reason(s, "paper")
+        assert reason is not None and "GLD" in reason
+        assert halt_reason(s, "live") is None
+
+
+@pytest.mark.db
+@needs_db
+def test_mode_flag_isolation_and_no_legacy_fallback(engine: Engine) -> None:
+    """paper 与 live 开关与熔断原因完全隔离，且绝不回退读取旧全局 trading_enabled。"""
+    with Session(engine) as s, s.begin():
+        # 即使残留旧全局 key='trading_enabled' 为 true，live 仍必须 fail-closed
+        s.add(SystemFlag(key="trading_enabled", value="true"))
+    with Session(engine) as s:
+        assert trading_enabled(s, "paper")
+        assert not trading_enabled(s, "live")
+        assert not trading_enabled(s, "sim")
+
+    # 仅开启 live 后，paper 熔断不得影响 live
+    with Session(engine) as s, s.begin():
+        enable_trading(s, "live")
+        halt_trading(s, "paper mismatch", "paper")
+    with Session(engine) as s:
+        assert not trading_enabled(s, "paper")
+        assert trading_enabled(s, "live")
+        assert halt_reason(s, "paper") is not None
+        assert halt_reason(s, "live") is None
+
+    # live 熔断不得影响已重新开启的 paper
+    with Session(engine) as s, s.begin():
+        enable_trading(s, "paper")
+        halt_trading(s, "live mismatch", "live")
+    with Session(engine) as s:
+        assert trading_enabled(s, "paper")
+        assert not trading_enabled(s, "live")
+        assert halt_reason(s, "live") is not None
+
+    # 非严格 "true" 值（如 "yes"、空字符串）运行时必须 fail-closed
+    for bad in ("yes", "", "TRUE", "1"):
+        with Session(engine) as s, s.begin():
+            s.get(SystemFlag, "trading_enabled:live").value = bad  # type: ignore[union-attr]
+        with Session(engine) as s:
+            assert not trading_enabled(s, "live")
+
+
+def test_flag_key_rejects_unknown_mode() -> None:
+    assert flag_key("trading_enabled", "paper") == "trading_enabled:paper"
+    assert flag_key("halt_reason", "live") == "halt_reason:live"
+    with pytest.raises(ValueError, match="未知交易模式"):
+        flag_key("trading_enabled", "prod")
 
 
 @pytest.mark.db

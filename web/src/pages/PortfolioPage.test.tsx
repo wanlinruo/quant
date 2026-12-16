@@ -169,3 +169,54 @@ describe("portfolio intraday estimates", () => {
     expect(url?.searchParams.get("mode")).toBe("live");
   });
 });
+
+describe("paper vs live compare panel", () => {
+  it("stays hidden when live has no data on paper view", async () => {
+    const fetch = mockApi(ROUTES);
+    renderPage(<PortfolioPage />, "/portfolio", mkMeta({ has: { live: false } }), "paper");
+    await screen.findByText("$101,000.00");
+    expect(screen.queryByTestId("portfolio-compare")).toBeNull();
+    expect(fetch.mock.calls.some(([u]) => String(u).includes("/api/portfolio/compare"))).toBe(false);
+  });
+
+  it("renders compare tabs and distinguishes missing baseline and unknown commission", async () => {
+    const compare = {
+      status: "ready",
+      note: "",
+      paper_state: "ready",
+      live_state: "ready",
+      paper_as_of: "2026-12-11",
+      live_as_of: "2026-12-11",
+      common_start: "2026-12-10",
+      curve: [
+        { date: "2026-12-10", paper_nav: 100, live_nav: 100, paper_nlv: 100000, live_nlv: 3000, diff_pct: 0 },
+        { date: "2026-12-11", paper_nav: 105, live_nav: 104, paper_nlv: 105000, live_nlv: 3120, diff_pct: -0.01 },
+      ],
+      holdings: [
+        { symbol: "QQQ", paper_qty: 100, live_qty: null, paper_weight: 0.5, live_weight: null, weight_diff: null },
+      ],
+      executions: [
+        {
+          trade_date: "2026-12-11",
+          strategy: "combo",
+          symbol: "QQQ",
+          side: "BUY",
+          paper: { status: "filled", filled_qty: 100, avg_price: 500.5, reference_price: 500, slippage: 0.001, commission: null },
+          live: { status: "unfilled", filled_qty: 0, avg_price: null, reference_price: 500, slippage: null, commission: null },
+          price_diff_pct: null,
+        },
+      ],
+    };
+    mockApi({ ...withMode("live"), "/api/portfolio/compare": [200, compare] });
+    const { user } = renderPage(<PortfolioPage />, "/portfolio?account=live", mkMeta({ has: { live: true } }), "live");
+    const box = await screen.findByTestId("portfolio-compare");
+    expect(screen.getByText("可对比")).toBeInTheDocument();
+
+    await user.click(within(box).getByRole("tab", { name: /持仓权重差/ }));
+    expect(within(box).getAllByText("无基准").length).toBeGreaterThanOrEqual(2);
+
+    await user.click(within(box).getByRole("tab", { name: /同信号成交/ }));
+    expect(within(box).getByText(/费用 未知/)).toBeInTheDocument();
+    expect(within(box).getByText("未成交")).toBeInTheDocument();
+  });
+});

@@ -1,4 +1,4 @@
-import type { SysContainerOut, SysDiskOut, SysResourceOut, SysTrendOut } from "../../api/types";
+import type { SysContainerOut, SysDiskOut, SysResourceOut, SysSchedulerOut, SysTrendOut } from "../../api/types";
 import { Sparkline } from "../../components/Sparkline";
 import { Stat } from "../../components/Stat";
 import { formatDateTimeET } from "../../lib/time";
@@ -57,6 +57,78 @@ export function Containers({ rows, version }: { rows: SysContainerOut[]; version
       </table>
       <div className="muted" style={{ marginTop: 8 }}>当前版本：<code>{version ?? "未知"}</code></div>
     </>
+  );
+}
+
+const MODE_LABEL: Record<string, string> = { paper: "模拟盘 PAPER", live: "实盘 LIVE", sim: "本地模拟 SIM" };
+const ROLE_LABEL: Record<string, string> = { full: "全量（共享数据 + 交易）", account_only: "仅本账户交易（只读共享数据）" };
+const JOB_CLS: Record<string, string> = { success: "ok", running: "info", failed: "err" };
+
+/** 双 scheduler 状态对照（模拟盘 scheduler vs 实盘 scheduler-live，严格只读，#145 / #72）。 */
+export function Schedulers({ rows }: { rows: SysSchedulerOut[] }) {
+  if (rows.length === 0) return <div className="muted">暂无调度器状态</div>;
+  return (
+    <table className="tbl sys-tbl" data-testid="dual-schedulers">
+      <thead>
+        <tr>
+          <th>账户</th>
+          <th>服务容器</th>
+          <th>职责</th>
+          <th>容器状态</th>
+          <th>熔断开关（只读）</th>
+          <th>最近任务</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((s) => {
+          const cState = s.stale ? "失联" : s.container_state ?? "未运行";
+          const cCls = s.stale ? "hold" : STATE_CLS[s.container_state ?? ""] ?? "info";
+          const swCls =
+            s.trading_enabled == null ? "info" : s.trading_enabled ? "ok" : "warn";
+          const swText =
+            s.trading_enabled == null
+              ? "状态未知"
+              : s.trading_enabled
+                ? "开启（允许下单）"
+                : "关闭（禁止下单）";
+          return (
+            <tr key={s.mode}>
+              <td>
+                <span className={s.mode === "live" ? "live-tag" : ""}>
+                  {MODE_LABEL[s.mode] ?? s.mode}
+                </span>
+              </td>
+              <td><code>{s.service}</code></td>
+              <td className="muted sm">{ROLE_LABEL[s.role] ?? s.role}</td>
+              <td>
+                <span className={`pill ${cCls}`} title={s.container_status ?? ""}>
+                  {cState}
+                </span>
+              </td>
+              <td>
+                <span className={`pill ${swCls}`}>{swText}</span>
+                {s.halt_reason ? (
+                  <div className="muted sm" style={{ marginTop: 4 }}>{s.halt_reason}</div>
+                ) : null}
+              </td>
+              <td>
+                {s.last_job ? (
+                  <span>
+                    <code>{s.last_job}</code>{" "}
+                    <span className="muted sm">{s.last_job_date ?? ""}</span>{" "}
+                    <span className={`pill ${JOB_CLS[s.last_job_status ?? ""] ?? "info"}`}>
+                      {s.last_job_status ?? "—"}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="muted">暂无记录</span>
+                )}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 

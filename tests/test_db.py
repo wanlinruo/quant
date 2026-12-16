@@ -104,10 +104,89 @@ def test_migration_matches_models(engine: Engine) -> None:
 @needs_db
 def test_trading_disabled_by_default(engine: Engine) -> None:
     with engine.connect() as conn:
-        value = conn.execute(
-            text("SELECT value FROM system_flags WHERE key = 'trading_enabled'")
-        ).scalar_one()
-    assert value == "false"
+        rows: dict[str, str] = {
+            str(k): str(v)
+            for k, v in conn.execute(
+                text("SELECT key, value FROM system_flags WHERE key LIKE 'trading_enabled%'")
+            ).all()
+        }
+    assert rows == {
+        "trading_enabled:sim": "false",
+        "trading_enabled:paper": "false",
+        "trading_enabled:live": "false",
+    }
+
+
+@pytest.mark.db
+@needs_db
+def test_mode_scoped_flags_migration_roundtrip_and_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DB_URL
+    monkeypatch.setenv("QUANT_DATABASE_URL", DB_URL)
+    cfg = _alembic_cfg()
+    command.downgrade(cfg, "base")
+    command.upgrade(cfg, "e5b3d9f21a84")
+
+    eng = create_engine(DB_URL)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text("UPDATE system_flags SET value = 'true' WHERE key = 'trading_enabled'")
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO system_flags (key, value) VALUES ('halt_reason', 'legacy reason')"
+                )
+            )
+
+        def _read_flags() -> dict[str, str]:
+            with eng.connect() as conn:
+                return {
+                    str(k): str(v)
+                    for k, v in conn.execute(text("SELECT key, value FROM system_flags")).all()
+                }
+
+        command.upgrade(cfg, "head")
+        flags = _read_flags()
+        assert flags["trading_enabled:paper"] == "true"
+        assert flags["trading_enabled:live"] == "false"
+        assert flags["trading_enabled:sim"] == "false"
+        assert flags["halt_reason:paper"] == "legacy reason"
+        assert "trading_enabled" not in flags
+        assert "halt_reason" not in flags
+
+        # 冲突保护：live 开启时拒绝静默降级合并
+        with eng.begin() as conn:
+            conn.execute(
+                text("UPDATE system_flags SET value = 'true' WHERE key = 'trading_enabled:live'")
+            )
+        with pytest.raises(RuntimeError, match="拒绝静默合并降级"):
+            command.downgrade(cfg, "e5b3d9f21a84")
+
+        # 人工关闭 live 后允许降级，并恢复 paper 状态到全局键
+        with eng.begin() as conn:
+            conn.execute(
+                text("UPDATE system_flags SET value = 'false' WHERE key = 'trading_enabled:live'")
+            )
+        command.downgrade(cfg, "e5b3d9f21a84")
+        flags = _read_flags()
+        assert flags["trading_enabled"] == "true"
+        assert flags["halt_reason"] == "legacy reason"
+        assert "trading_enabled:paper" not in flags
+        assert "trading_enabled:live" not in flags
+
+        # 非法旧值（如 'yes'）升级时必须 fail-closed 视为 'false'
+        with eng.begin() as conn:
+            conn.execute(
+                text("UPDATE system_flags SET value = 'yes' WHERE key = 'trading_enabled'")
+            )
+        command.upgrade(cfg, "head")
+        flags = _read_flags()
+        assert flags["trading_enabled:paper"] == "false"
+        assert flags["trading_enabled:live"] == "false"
+    finally:
+        eng.dispose()
 
 
 def _insert_order(conn: object, cid: str, **overrides: object) -> None:

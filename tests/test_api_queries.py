@@ -88,7 +88,9 @@ def test_queue_and_failures(db_url: str) -> None:
         assert all("\n" not in f.message for f in failures)
         jobs = {j.job_name: j for j in queries.job_status(s)}
         assert jobs["daily_signal"].error == "数据校验未通过"
-        assert queries.flags(s)["trading_enabled"] == "false"
+        assert queries.flags(s)["trading_enabled:paper"] == "false"
+        assert queries.flags(s)["trading_enabled:live"] == "false"
+        assert "trading_enabled" not in queries.flags(s)
         assert queries.last_job_finished(s) is not None
     eng.dispose()
 

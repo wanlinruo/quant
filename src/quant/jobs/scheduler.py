@@ -36,7 +36,7 @@ from quant.core.settings import ConfigError, ScheduleSettings, load_settings
 from quant.db.models import JobAttempt, JobRun, Signal
 from quant.engine.executor import ET
 from quant.jobs.daily import JOB_FUNCS, QUIET, JobContext
-from quant.jobs.runner import job_status, run_job
+from quant.jobs.runner import ACCOUNT_JOBS, SHARED_DATA_JOBS, job_status, run_job
 from quant.market.job import MarketDataPending
 from quant.notify.base import Level
 
@@ -109,7 +109,8 @@ def day_plan(
         ("market_extras", _at(d, schedule.market_extras) - early),
         ("stock_data", _at(d, schedule.stock_data) - early),
     ]
-    return sorted(plan, key=lambda x: x[1])
+    allowed = ACCOUNT_JOBS if schedule.role == "account_only" else (ACCOUNT_JOBS | SHARED_DATA_JOBS)
+    return sorted((item for item in plan if item[0] in allowed), key=lambda x: x[1])
 
 
 def execution_plan(
@@ -139,11 +140,20 @@ class Scheduler:
         self._now = now or ctx.now
         self._attempted: set[tuple[str, date]] = set()
         self.stop_requested = False
+        if (
+            self.ctx.settings.schedule.role == "account_only"
+            and self._data_owner_mode == self.ctx.mode
+        ):
+            raise ConfigError("account_only 模式不能将自身设为 data_owner_mode")
+
+    @property
+    def _data_owner_mode(self) -> str:
+        return self.ctx.settings.schedule.effective_data_owner(self.ctx.mode)
 
     def _ready(self, name: str, d: date) -> bool:
         with Session(self.ctx.engine) as s:
             if name == "daily_signal":
-                return job_status(s, "daily_data", d, self.ctx.mode) == "success"
+                return job_status(s, "daily_data", d, self._data_owner_mode) == "success"
             if name == "daily_report":
                 return job_status(s, "daily_execute", d, self.ctx.mode) in ("success", "failed")
         return True
@@ -180,6 +190,10 @@ class Scheduler:
         d = now.astimezone(ET).date()
         results = []
         plan = execution_plan(d, self.ctx.settings.schedule, self.ctx.calendar)
+        if self.ctx.settings.schedule.role == "account_only":
+            illegal = [name for name, _, _ in plan if name in SHARED_DATA_JOBS]
+            if illegal:
+                raise RuntimeError(f"account_only 计划表非法包含共享数据任务：{illegal}")
         # 重启后先处理已到点的交易主链，过期的市场展示补数不能排在执行任务前。
         for name, trade_day, at in sorted(
             plan, key=lambda item: (item[0] == "market_data", item[2])
@@ -242,7 +256,13 @@ class Scheduler:
         return results
 
     def run_forever(self, sleep: Callable[[float], None] = time.sleep) -> None:
-        log.info("scheduler 启动：mode=%s strategy=%s", self.ctx.mode, self.ctx.strategy_name)
+        log.info(
+            "scheduler 启动：mode=%s role=%s data_owner=%s strategy=%s",
+            self.ctx.mode,
+            self.ctx.settings.schedule.role,
+            self._data_owner_mode,
+            self.ctx.strategy_name,
+        )
         while not self.stop_requested:
             try:
                 self.tick()

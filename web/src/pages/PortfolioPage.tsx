@@ -28,6 +28,7 @@ import { useApi } from "../hooks/useApi";
 import { money, num, pct, qty, signedMoney, signedPct } from "../lib/format";
 import { formatDateTimeET } from "../lib/time";
 import { useShell } from "../shell";
+import { ComparePanel } from "./portfolio/ComparePanel";
 
 const NA = "数据不足";
 const ROW2_H = 400;
@@ -63,8 +64,9 @@ function sleeveText(s: string | null | undefined): string {
 }
 
 export function PortfolioPage() {
-  const { account } = useShell();
+  const { meta, account } = useShell();
   const live = account === "live";
+  const showCompare = live || meta.accounts.some((a) => a.mode === "live" && a.has_data);
   const base = `/api/portfolio/${account}`;
   const overview = useApi<PortfolioOverview>(`${base}/overview`, undefined, 3 * 60_000);
   const perf = useApi<PerformanceOut>(`${base}/performance`);
@@ -114,6 +116,13 @@ export function PortfolioPage() {
           <TradesPanel base={base} live={live} />
         </Cell>
       </Grid>
+      {showCompare && (
+        <Grid>
+          <Cell span={12}>
+            <ComparePanel live={live} />
+          </Cell>
+        </Grid>
+      )}
     </div>
   );
 }

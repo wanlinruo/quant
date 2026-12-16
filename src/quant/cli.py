@@ -341,24 +341,25 @@ def baseline(args: argparse.Namespace, settings: Settings, out: Any = None) -> i
 def trading(args: argparse.Namespace, settings: Settings, out: Any = None) -> int:
     from sqlalchemy.orm import Session
 
-    from quant.db.models import SystemFlag
-    from quant.engine.reconcile import HALT_REASON, enable_trading, halt_trading, trading_enabled
+    from quant.engine.reconcile import enable_trading, halt_reason, halt_trading, trading_enabled
 
     out = out or sys.stdout
+    mode = settings.trading_mode
     engine = _engine(settings)
     with Session(engine) as s, s.begin():
-        reason = s.get(SystemFlag, HALT_REASON)
+        reason = halt_reason(s, mode)
         if args.action == "disable":
-            halt_trading(s, args.reason)
+            halt_trading(s, args.reason, mode)
+            reason = halt_reason(s, mode)
         elif args.action == "enable":
             if not args.yes:
                 print("开启交易需加 --yes；请先确认对账一致、熔断原因已处理", file=out)
                 return 1
-            enable_trading(s)
-        enabled = trading_enabled(s)
-        print(f"trading_enabled={'true' if enabled else 'false'}", file=out)
+            enable_trading(s, mode)
+        enabled = trading_enabled(s, mode)
+        print(f"[{mode}] trading_enabled={'true' if enabled else 'false'}", file=out)
         if reason is not None:
-            print(f"上次熔断原因：{reason.value}", file=out)
+            print(f"上次熔断原因：{reason}", file=out)
     engine.dispose()
     return 0
 

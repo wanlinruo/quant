@@ -17,8 +17,8 @@ from fakes import Clock, FakeBroker
 from quant import cli
 from quant.broker import tiger
 from quant.core.settings import Settings
-from quant.db.models import AccountSnapshotRow, PositionSnapshot, SystemFlag
-from quant.engine.reconcile import expected_positions, trading_enabled
+from quant.db.models import AccountSnapshotRow, PositionSnapshot
+from quant.engine.reconcile import expected_positions, halt_reason, trading_enabled
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_URL = os.environ.get("QUANT_TEST_DATABASE_URL")
@@ -101,12 +101,16 @@ def test_trading_enable_needs_yes(engine: Engine) -> None:
     args = argparse.Namespace(action="enable", yes=False, reason="")
     assert cli.trading(args, settings, out) == 1
     with Session(engine) as s:
-        assert not trading_enabled(s)
+        assert not trading_enabled(s, "paper")
     args = argparse.Namespace(action="enable", yes=True, reason="")
     assert cli.trading(args, settings, out) == 0
+    with Session(engine) as s:
+        assert trading_enabled(s, "paper")
+        assert not trading_enabled(s, "live")
     args = argparse.Namespace(action="disable", yes=False, reason="测试")
     assert cli.trading(args, settings, out) == 0
     with Session(engine) as s:
-        assert not trading_enabled(s)
-        reason = s.get(SystemFlag, "halt_reason")
-        assert reason is not None and "测试" in reason.value
+        assert not trading_enabled(s, "paper")
+        reason = halt_reason(s, "paper")
+        assert reason is not None and "测试" in reason
+        assert halt_reason(s, "live") is None

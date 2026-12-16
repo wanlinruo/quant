@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from quant.api import portfolio, queries
+from quant.api import compare, portfolio, queries
 from quant.api.deps import get_events, get_session, get_settings, get_store, get_universe_store
 from quant.api.schemas import (
     AccountPoint,
@@ -19,6 +19,7 @@ from quant.api.schemas import (
     Mode,
     OrderOut,
     PerformanceOut,
+    PortfolioCompareOut,
     PortfolioOverview,
     Position,
     RebalancePreview,
@@ -33,6 +34,12 @@ Month = Annotated[str | None, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
 
 def _stores() -> portfolio.Stores:
     return portfolio.Stores(get_store(), get_universe_store())
+
+
+@router.get("/portfolio/compare")
+def portfolio_compare(s: SessionDep) -> PortfolioCompareOut:
+    """只读对比模拟盘（paper）与实盘（live）的净值、持仓权重与同信号成交（#144 / #72）。"""
+    return compare.portfolio_compare(s)
 
 
 @router.get("/portfolio/{mode}/positions")

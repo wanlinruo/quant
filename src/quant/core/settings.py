@@ -45,7 +45,7 @@ class MarketSettings(_Section):
 
 
 class ScheduleSettings(_Section):
-    """各任务的美东时间，HH:MM。"""
+    """各任务的美东时间，HH:MM，以及双 scheduler 角色拆分（#142）。"""
 
     daily_data: str = "16:30"
     daily_signal: str = "17:00"
@@ -53,6 +53,10 @@ class ScheduleSettings(_Section):
     market_data: str = "00:10"  # 目标交易日的次一自然日；Basic 当日 REST 数据需美东跨日
     market_extras: str = "21:00"  # 当晚首页宏观、新闻、财经日历
     stock_data: str = "21:15"  # 个股页新闻与财务指标（#70 第 3 批），约 12 分钟
+    # full：运行共享数据采集 + 本账户交易链；account_only：仅运行本账户交易链（如 scheduler-live）
+    role: Literal["full", "account_only"] = "full"
+    # account_only 时共享 daily_data 的归属模式（未指定时默认 paper）
+    data_owner_mode: TradingMode | None = None
 
     @field_validator(
         "daily_data", "daily_signal", "daily_execute", "market_data", "market_extras", "stock_data"
@@ -63,6 +67,12 @@ class ScheduleSettings(_Section):
         if not (sep and hh.isdigit() and mm.isdigit() and int(hh) < 24 and int(mm) < 60):
             raise ValueError(f"时间格式应为 HH:MM：{v!r}")
         return f"{int(hh):02d}:{int(mm):02d}"
+
+    def effective_data_owner(self, mode: TradingMode) -> TradingMode:
+        """返回本节点 daily_signal 应校验的 daily_data 归属模式。"""
+        if self.data_owner_mode is not None:
+            return self.data_owner_mode
+        return "paper" if self.role == "account_only" else mode
 
 
 class ExecutorSettings(_Section):
@@ -205,6 +215,14 @@ class Settings(BaseSettings):
         if self.trading_mode == "paper" and self.executor.allow_fractional:
             raise ConfigError(
                 "TRADING_MODE=paper 模拟账户不支持碎股，禁止开启 executor.allow_fractional"
+            )
+        if (
+            self.schedule.role == "account_only"
+            and self.schedule.effective_data_owner(self.trading_mode) == self.trading_mode
+        ):
+            raise ConfigError(
+                "schedule.role=account_only 不运行 daily_data，"
+                "data_owner_mode 不能等于当前 trading_mode"
             )
         return self
 
