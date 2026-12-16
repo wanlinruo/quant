@@ -413,6 +413,47 @@ class TestFractionalTigerBroker:
         with pytest.raises(BrokerError, match="None"):
             b.fractional_support(["NVDA"])
 
+    def test_fractional_support_queries_missing_us_flags_once(self) -> None:
+        from tigeropen.common.consts import Currency, SecurityType
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        calls: list[str] = []
+
+        def stock(symbol: str, flag: object) -> NS:
+            return NS(
+                symbol=symbol,
+                market="US",
+                currency="USD",
+                sec_type="STK",
+                support_fractional_share=flag,
+            )
+
+        trade.get_contracts = lambda batch: [  # type: ignore[attr-defined]
+            stock(s, False if s == "NO" else None) for s in batch
+        ]
+
+        def detail(symbol: str, *, sec_type: object, currency: object) -> NS | None:
+            assert sec_type == SecurityType.STK and currency == Currency.USD
+            calls.append(symbol)
+            return {
+                "SPY": stock("SPY", True),
+                "QQQ": stock("QQQ", False),
+                "WRONG": stock("OTHER", True),
+                "BAD": stock("BAD", 1),
+                "EMPTY": None,
+            }[symbol]
+
+        trade.get_contract = detail  # type: ignore[attr-defined]
+        assert b.fractional_support(["SPY", "QQQ", "NO", "WRONG", "BAD", "EMPTY", "SPY"]) == {
+            "SPY": FractionalSupport.SUPPORTED,
+            "QQQ": FractionalSupport.UNSUPPORTED,
+            "NO": FractionalSupport.UNSUPPORTED,
+            "WRONG": FractionalSupport.UNKNOWN,
+            "BAD": FractionalSupport.UNKNOWN,
+            "EMPTY": FractionalSupport.UNKNOWN,
+        }
+        assert calls == ["SPY", "QQQ", "WRONG", "BAD", "EMPTY"]
+
     def test_batch_chunking_for_quotes_and_fractional_support(self) -> None:
         """超过 20 个代码（含重复）时自动去重并按最多 20 个/批请求合并（#143）。"""
         syms = [f"S{i:02d}" for i in range(45)] + ["S00", "S01"]
