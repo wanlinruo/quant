@@ -10,7 +10,7 @@ import { formatDateTimeET } from "../lib/time";
 import { useShell } from "../shell";
 import { AttemptsDialog, JobGrid } from "./system/JobGrid";
 import { Banner, Events, Queue, Risk, Sources, Timeline, Upcoming } from "./system/Panels";
-import { Containers, DiskForecast, NO_SAMPLES, ResourceCard, TrendChart } from "./system/Resources";
+import { Containers, DiskForecast, NO_SAMPLES, ResourceCard, Schedulers, TrendChart } from "./system/Resources";
 
 const ROW4_H = 330;
 const ROW5_H = 300;
@@ -62,6 +62,15 @@ export function SystemPage() {
               <Cell span={4}><Panel title="风控限额" height={ROW5_H} scroll><Risk rows={o.risk ?? []} /></Panel></Cell>
               <Cell span={3}><Panel title="接下来的交易日" height={ROW5_H} scroll><Upcoming rows={o.upcoming ?? []} /></Panel></Cell>
             </Grid>
+            {(o.schedulers?.length ?? 0) > 0 && (
+              <Grid>
+                <Cell span={12}>
+                  <Panel title="双账户调度器 · 模拟盘 / 实盘" right={<span className="muted">开关只能在服务器命令行修改：quant trading</span>}>
+                    <Schedulers rows={o.schedulers ?? []} />
+                  </Panel>
+                </Cell>
+              </Grid>
+            )}
             <Grid>
               <Cell span={5}><Panel title="服务容器" height={ROW6_H} scroll><Containers rows={o.resources?.containers ?? []} version={o.resources?.version} /></Panel></Cell>
               <Cell span={4}><Panel title="告警与事件 · 近 30 天" height={ROW6_H} scroll><Events rows={o.events ?? []} /></Panel></Cell>
