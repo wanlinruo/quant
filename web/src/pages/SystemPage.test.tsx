@@ -147,4 +147,50 @@ describe("SystemPage", () => {
     const t = await screen.findByTestId("trend");
     expect(t.querySelectorAll("polyline.cpu")).toHaveLength(2);
   });
+
+  it("renders dual scheduler panel with isolated kill-switch status and stays read-only", async () => {
+    const schedulers = [
+      {
+        mode: "paper",
+        service: "scheduler",
+        role: "full",
+        container_state: "running",
+        container_status: "Up 5 hours",
+        stale: false,
+        trading_enabled: true,
+        halt_reason: null,
+        last_job: "daily_data",
+        last_job_status: "success",
+        last_job_date: "2026-12-15",
+        last_job_finished: "2026-12-15T21:35:00Z",
+      },
+      {
+        mode: "live",
+        service: "scheduler-live",
+        role: "account_only",
+        container_state: "running",
+        container_status: "Up 2 hours",
+        stale: false,
+        trading_enabled: false,
+        halt_reason: "shadow mode",
+        last_job: "daily_signal",
+        last_job_status: "success",
+        last_job_date: "2026-12-15",
+        last_job_finished: "2026-12-15T22:02:00Z",
+      },
+    ];
+    const fetch = mockApi({ ...BASE, "/api/system/overview": [200, { ...SYS, schedulers }] });
+    renderPage(<SystemPage />, "/system");
+    const tbl = await screen.findByTestId("dual-schedulers");
+    expect(within(tbl).getByText("scheduler")).toBeInTheDocument();
+    expect(within(tbl).getByText("scheduler-live")).toBeInTheDocument();
+    expect(within(tbl).getByText("开启（允许下单）")).toBeInTheDocument();
+    expect(within(tbl).getByText("关闭（禁止下单）")).toBeInTheDocument();
+    expect(within(tbl).getByText("shadow mode")).toBeInTheDocument();
+    // 静态只读护栏：双 scheduler 面板不含任何按钮，且所有请求均为只读 GET
+    expect(within(tbl).queryAllByRole("button")).toHaveLength(0);
+    for (const [, init] of fetch.mock.calls) {
+      expect(((init as RequestInit | undefined)?.method ?? "GET").toUpperCase()).toBe("GET");
+    }
+  });
 });
