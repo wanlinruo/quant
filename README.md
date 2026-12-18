@@ -2,7 +2,7 @@
 
 个人美股量化交易系统：老虎证券 OpenAPI 下单，日频 ETF 轮动起步。完整设计见 [`docs/PROJECT_PLAN.md`](docs/PROJECT_PLAN.md)，开发约定见 [`CLAUDE.md`](CLAUDE.md)。
 
-> 当前阶段：Phase 4 模拟盘稳定性验收。交易主链、回测和面板已上线；完整交易日容量验收 [#100](https://github.com/wanlinruo/quant/issues/100) 已通过，[连续运行验收 #34](https://github.com/wanlinruo/quant/issues/34) 截至 2026-11-11 为 5 / 20，尚未切换实盘。最新逐日证据及人工介入边界以 #34 为准。
+> 当前阶段：Phase 4 模拟盘稳定性验收。交易主链、回测、面板与实盘只读通道已上线；完整交易日容量验收 [#100](https://github.com/wanlinruo/quant/issues/100) 已通过，[连续运行验收 #34](https://github.com/wanlinruo/quant/issues/34) 自 2026-12-07 重新计数，截至 2026-12-17 为 9 / 20，尚未授权实盘下单。最新逐日证据及人工介入边界以 #34 为准。
 
 ## 快速开始
 
