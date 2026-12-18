@@ -1107,3 +1107,435 @@ def test_codex_final_regression_coverage(tmp_path: Path, monkeypatch: pytest.Mon
         )
     assert disk_fail_triggered is True
     assert t_disk_err.cancelled == [7001]  # 冲突发生后即使写盘失败，finally 也未二次撤单
+
+
+def test_default_state_dir_and_strict_mode_rejects_bad_perms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#156 P0-1/P1-3：默认 /data/stage-c-smoke，拒绝非 0700，严格模式要求预建挂载点。"""
+    mod = _load_mod()
+    assert str(mod.DEFAULT_STATE_DIR) == "/data/stage-c-smoke"
+
+    bad_dir = tmp_path / "loose_dir"
+    bad_dir.mkdir(mode=0o755)
+    bad_dir.chmod(0o755)
+    with pytest.raises(mod.SmokeGuardError, match="0700"):
+        mod.SmokeStateStore(bad_dir, LIVE_ACCOUNT, TRADE_DAY, strict_mode=True)
+    # 若该路径被配置为 DEFAULT_STATE_DIR，则 dry-run（strict_mode=False）也严格拒绝，绝不自动 chmod
+    monkeypatch.setattr(mod, "DEFAULT_STATE_DIR", bad_dir)
+    with pytest.raises(mod.SmokeGuardError, match="0700"):
+        mod.SmokeStateStore(bad_dir, LIVE_ACCOUNT, TRADE_DAY, strict_mode=False)
+
+    # 严格模式禁止自动创建缺失目录
+    missing_dir = tmp_path / "not_created"
+    with pytest.raises(mod.SmokeGuardError, match="禁止自动创建"):
+        mod.SmokeStateStore(missing_dir, LIVE_ACCOUNT, TRADE_DAY, strict_mode=True)
+
+    # 要求持久化挂载点时拒绝普通目录
+    good_dir = tmp_path / "good_dir"
+    good_dir.mkdir(mode=0o700)
+    good_dir.chmod(0o700)
+    with pytest.raises(mod.SmokeGuardError, match="持久化挂载点"):
+        mod.SmokeStateStore(good_dir, LIVE_ACCOUNT, TRADE_DAY, strict_mode=True, require_mount=True)
+
+
+def test_delay_quote_validation_boundaries_and_no_silent_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#156 P1：realtime 失败绝不静默调 delay；delay 严格校验 halted/时间戳/2%偏差/缺失参数。"""
+    mod = _load_mod()
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setattr(mod, "is_dev_machine", lambda: False)
+    monkeypatch.setattr(mod, "read_db_precheck", lambda engine, d: _ok_db_snapshot(mod))
+    cal = mod.get_calendar()
+
+    # 1) realtime 4000 权限错误绝不调用 get_stock_delay_briefs
+    delay_calls = 0
+
+    class PermDeniedQuote:
+        def get_stock_briefs(self, symbols: list[str]) -> pd.DataFrame:
+            raise RuntimeError("4000: permission denied")
+
+        def get_stock_delay_briefs(self, symbols: list[str]) -> pd.DataFrame:
+            nonlocal delay_calls
+            delay_calls += 1
+            return pd.DataFrame()
+
+    with pytest.raises(RuntimeError, match="4000"):
+        mod.run_fractional_smoke(
+            _live_settings(),
+            _make_cfg(mod, tmp_path / "rt_denied", execute=False),
+            engine=NS(),
+            trade_client=FakeSmokeTrade(),
+            quote_client=PermDeniedQuote(),
+            account=LIVE_ACCOUNT,
+            now=lambda: NOW_OK,
+            hostname=PROD_HOST,
+        )
+    assert delay_calls == 0
+
+    # 2) 程序化未知 quote_source 与 delay 缺人工价/核价时间均在连接券商前拒绝
+    with pytest.raises(mod.SmokeGuardError, match="非法行情源"):
+        mod.validate_pre_broker_env(
+            _live_settings(),
+            _make_cfg(mod, tmp_path / "bad_src", execute=False, quote_source="delayed"),
+            hostname=PROD_HOST,
+        )
+    with pytest.raises(mod.SmokeGuardError, match="manual-ref-price"):
+        mod.validate_pre_broker_env(
+            _live_settings(),
+            _make_cfg(mod, tmp_path / "no_px", execute=False, quote_source="delay"),
+            hostname=PROD_HOST,
+        )
+    with pytest.raises(mod.SmokeGuardError, match="manual-ref-time"):
+        mod.validate_pre_broker_env(
+            _live_settings(),
+            _make_cfg(
+                mod,
+                tmp_path / "no_tm",
+                execute=False,
+                quote_source="delay",
+                manual_ref_price=D("500"),
+            ),
+            hostname=PROD_HOST,
+        )
+
+    # 3) halted 严格校验：仅 False / 0 / 0.0 通过；True / 1 / NaN / None / "0" 拒绝
+    def _delay_quote(
+        *, close: Any = 500.0, halted: Any = 0.0, ts_ms: Any = None, extra_row: bool = False
+    ) -> Any:
+        t = int((NOW_OK - timedelta(minutes=15)).timestamp() * 1000) if ts_ms is None else ts_ms
+        rows = [{"symbol": "QQQ", "close": close, "halted": halted, "time": t}]
+        if extra_row:
+            rows.append({"symbol": "SPY", "close": 600.0, "halted": 0.0, "time": t})
+
+        class _Q:
+            def get_stock_delay_briefs(self, symbols: list[str]) -> pd.DataFrame:
+                return pd.DataFrame(rows)
+
+        return _Q()
+
+    for good_h in (False, 0, 0.0):
+        q = mod.fetch_verified_delay_quote(
+            _delay_quote(halted=good_h),
+            now_fn=lambda: NOW_OK,
+            cal=cal,
+            trade_date=TRADE_DAY,
+            manual_ref_price=D("500"),
+            manual_ref_time=NOW_OK - timedelta(seconds=10),
+        )
+        assert q.effective_ref_price == D("500")
+        assert q.evidence["halted"] == 0
+
+    with pytest.raises(mod.SmokeGuardError, match="realtime 行情源不允许传入 --manual-ref-time"):
+        mod.validate_pre_broker_env(
+            _live_settings(),
+            _make_cfg(
+                mod,
+                tmp_path / "rt_with_tm",
+                execute=False,
+                quote_source="realtime",
+                manual_ref_time=NOW_OK,
+            ),
+            hostname=PROD_HOST,
+        )
+
+    for bad_h in (True, 1, 1.0, float("nan"), None, "0", b"0", D("1e-1000")):
+        with pytest.raises(mod.SmokeGuardError, match="halted"):
+            mod.fetch_verified_delay_quote(
+                _delay_quote(halted=bad_h),
+                now_fn=lambda: NOW_OK,
+                cal=cal,
+                trade_date=TRADE_DAY,
+                manual_ref_price=D("500"),
+                manual_ref_time=NOW_OK - timedelta(seconds=10),
+            )
+
+    # 4) 时间戳边界：-60s / 1800s 通过；-61s / 1801s / 秒级时间戳 拒绝
+    for ok_delta in (-60, 1800):
+        ts_ok = int((NOW_OK - timedelta(seconds=ok_delta)).timestamp() * 1000)
+        q = mod.fetch_verified_delay_quote(
+            _delay_quote(ts_ms=ts_ok),
+            now_fn=lambda: NOW_OK,
+            cal=cal,
+            trade_date=TRADE_DAY,
+            manual_ref_price=D("500"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        )
+        assert q.effective_ref_price == D("500")
+
+    for bad_delta in (-61, 1801):
+        ts_bad = int((NOW_OK - timedelta(seconds=bad_delta)).timestamp() * 1000)
+        with pytest.raises(mod.SmokeGuardError, match="延迟行情"):
+            mod.fetch_verified_delay_quote(
+                _delay_quote(ts_ms=ts_bad),
+                now_fn=lambda: NOW_OK,
+                cal=cal,
+                trade_date=TRADE_DAY,
+                manual_ref_price=D("500"),
+                manual_ref_time=NOW_OK - timedelta(seconds=5),
+            )
+
+    with pytest.raises(mod.SmokeGuardError, match="量级异常"):
+        mod.fetch_verified_delay_quote(
+            _delay_quote(ts_ms=int(NOW_OK.timestamp())),
+            now_fn=lambda: NOW_OK,
+            cal=cal,
+            trade_date=TRADE_DAY,
+            manual_ref_price=D("500"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        )
+
+    # 5) 2% 偏差边界：恰好 2%（510 vs 500）通过；2.01%（510.05 vs 500）拒绝
+    q_edge = mod.fetch_verified_delay_quote(
+        _delay_quote(close=500.0),
+        now_fn=lambda: NOW_OK,
+        cal=cal,
+        trade_date=TRADE_DAY,
+        manual_ref_price=D("510"),
+        manual_ref_time=NOW_OK - timedelta(seconds=5),
+    )
+    assert q_edge.effective_ref_price == D("510")
+
+    with pytest.raises(mod.SmokeGuardError, match="超过上限 2%"):
+        mod.fetch_verified_delay_quote(
+            _delay_quote(close=500.0),
+            now_fn=lambda: NOW_OK,
+            cal=cal,
+            trade_date=TRADE_DAY,
+            manual_ref_price=D("510.05"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        )
+
+
+def test_delay_mode_full_flow_and_manual_ref_expiry_before_c4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#156 P0-2 / P1-6：delay 模式四次独立取价并落盘证据；C3 后人工价过期阻断 C4 进入恢复态。"""
+    mod = _load_mod()
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setattr(mod, "is_dev_machine", lambda: False)
+    monkeypatch.setattr(mod, "read_db_precheck", lambda engine, d: _ok_db_snapshot(mod))
+
+    delay_ts = int((NOW_OK - timedelta(minutes=15)).timestamp() * 1000)
+
+    class CountingDelayQuote:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_stock_delay_briefs(self, symbols: list[str]) -> pd.DataFrame:
+            self.calls += 1
+            return pd.DataFrame(
+                [{"symbol": "QQQ", "close": 620.0, "halted": 0.0, "time": delay_ts}]
+            )
+
+    # 1) delay 模式 --dry-run 通过且返回延迟行情摘要
+    q_dry = CountingDelayQuote()
+    out = io.StringIO()
+    res_dry = mod.run_fractional_smoke(
+        _live_settings(),
+        _make_cfg(
+            mod,
+            tmp_path / "delay_dry",
+            execute=False,
+            quote_source="delay",
+            manual_ref_price=D("626.50"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        ),
+        engine=NS(),
+        trade_client=FakeSmokeTrade(),
+        quote_client=q_dry,
+        account=LIVE_ACCOUNT,
+        now=lambda: NOW_OK,
+        hostname=PROD_HOST,
+        out=out,
+    )
+    assert res_dry.status == "dry_run_ok"
+    assert q_dry.calls == 1
+    assert "source=delay" in out.getvalue()
+    assert res_dry.account_before["quote_source"] == "delay"
+
+    # 2) delay 模式完整 --execute：4 次取价 + 订单落盘 quote_evidence + 限价基于 manual_ref_price
+    from tigeropen.common.consts import OrderStatus as SdkStatus
+
+    def _happy_delay_trade() -> FakeSmokeTrade:
+        t = FakeSmokeTrade()
+        cid_c2 = make_client_order_id(TRADE_DAY, "smokec", "QQQ", Side.BUY, 1)
+        cid_c3 = make_client_order_id(TRADE_DAY, "smokec", "QQQ", Side.BUY, 2)
+        cid_c4 = make_client_order_id(TRADE_DAY, "smokec", "QQQ", Side.SELL, 1)
+        t.order_polls[7001] = [
+            _sdk_order(
+                order_id=7001,
+                cid=cid_c2,
+                action="BUY",
+                raw_status=SdkStatus.HELD,
+                quantity=1,
+                quantity_scale=2,
+                filled=0,
+                filled_scale=0,
+                limit_price=563.85,
+                avg_fill_price=0,
+                commission=None,
+            ),
+            _sdk_order(
+                order_id=7001,
+                cid=cid_c2,
+                action="BUY",
+                raw_status=SdkStatus.CANCELLED,
+                quantity=1,
+                quantity_scale=2,
+                filled=0,
+                filled_scale=0,
+                limit_price=563.85,
+                avg_fill_price=0,
+                commission=None,
+            ),
+        ]
+        t.order_polls[7002] = [
+            _sdk_order(
+                order_id=7002,
+                cid=cid_c3,
+                action="BUY",
+                raw_status=SdkStatus.FILLED,
+                quantity=2,
+                quantity_scale=2,
+                filled=2,
+                filled_scale=2,
+                limit_price=627.76,
+                avg_fill_price=626.6,
+                commission=0.13,
+            )
+        ]
+        t.order_polls[7003] = [
+            _sdk_order(
+                order_id=7003,
+                cid=cid_c4,
+                action="SELL",
+                raw_status=SdkStatus.FILLED,
+                quantity=2,
+                quantity_scale=2,
+                filled=2,
+                filled_scale=2,
+                limit_price=625.24,
+                avg_fill_price=626.4,
+                commission=0.13,
+            )
+        ]
+        orig_place = t.place_order
+
+        def _place_with_pos(order: Any) -> int:
+            oid = orig_place(order)
+            if oid == 7002:
+                assert t.positions is not None
+                t.positions.append(
+                    NS(
+                        contract=NS(symbol="QQQ"),
+                        quantity=2,
+                        position_scale=2,
+                        position_qty=0.02,
+                        salable_qty=0.02,
+                        average_cost=626.6,
+                        market_value=12.53,
+                    )
+                )
+            elif oid == 7003:
+                assert t.positions is not None
+                t.positions = [p for p in t.positions if p.contract.symbol != "QQQ"]
+            return oid
+
+        t.place_order = _place_with_pos  # type: ignore[method-assign]
+        return t
+
+    q_exec = CountingDelayQuote()
+    res_exec = mod.run_fractional_smoke(
+        _live_settings(),
+        _make_cfg(
+            mod,
+            tmp_path / "delay_exec",
+            execute=True,
+            auth_token="TOKEN-DELAY-OK-01",
+            quote_source="delay",
+            manual_ref_price=D("626.50"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        ),
+        engine=NS(),
+        trade_client=_happy_delay_trade(),
+        quote_client=q_exec,
+        account=LIVE_ACCOUNT,
+        now=lambda: NOW_OK,
+        sleep=lambda _s: None,
+        hostname=PROD_HOST,
+    )
+    assert res_exec.status == "completed"
+    assert q_exec.calls == 4  # C1 + C2 + C3 + C4
+    assert res_exec.state_file is not None
+    saved = json.loads(res_exec.state_file.read_text(encoding="utf-8"))
+    for step_key in ("c2_cancel", "c3_buy", "c4_sell"):
+        ev = saved["orders"][step_key]["quote_evidence"]
+        assert ev["quote_source"] == "delay"
+        assert ev["effective_ref_price"] == "626.50"
+        assert ev["delay_price"] == "620.0"
+
+    # 3) C3 成交后时钟推进导致 manual_ref_time 过期 -> C4 禁止提交，进入 RECOVERY_REQUIRED
+    q_exp = CountingDelayQuote()
+    t_exp = _happy_delay_trade()
+    current_clock = NOW_OK
+
+    def _advancing_now() -> datetime:
+        # C1(1)、C2(2)、C3(3) 取价均在有效期内；进入 C4 前时间推进 70 秒触发过期
+        if q_exp.calls >= 3 and len(t_exp.placed) >= 2:
+            return NOW_OK + timedelta(seconds=70)
+        return current_clock
+
+    with pytest.raises(mod.SmokeGuardError, match="已过期"):
+        mod.run_fractional_smoke(
+            _live_settings(),
+            _make_cfg(
+                mod,
+                tmp_path / "delay_exp",
+                execute=True,
+                auth_token="TOKEN-DELAY-EXP-01",
+                quote_source="delay",
+                manual_ref_price=D("626.50"),
+                manual_ref_time=NOW_OK - timedelta(seconds=5),
+            ),
+            engine=NS(),
+            trade_client=t_exp,
+            quote_client=q_exp,
+            account=LIVE_ACCOUNT,
+            now=_advancing_now,
+            sleep=lambda _s: None,
+            hostname=PROD_HOST,
+        )
+    # 仅提交了 C2 与 C3，未提交 C4，且完整落盘 RECOVERY_REQUIRED 供重跑阻断
+    assert len(t_exp.placed) == 2
+    exp_dir = tmp_path / "delay_exp"
+    state_files = [p for p in exp_dir.glob("smoke-*-2026-12-18.json")]
+    assert len(state_files) == 1
+    exp_state = json.loads(state_files[0].read_text(encoding="utf-8"))
+    assert exp_state["phase"] == "RECOVERY_REQUIRED"
+    assert exp_state["orders"]["c3_buy"]["state"] == "POSITION_VERIFIED"
+    assert "c4_sell" not in exp_state["orders"]
+
+    # 恢复后再次执行必须返回 recovery_required 且零新增订单
+    res_rec = mod.run_fractional_smoke(
+        _live_settings(),
+        _make_cfg(
+            mod,
+            exp_dir,
+            execute=True,
+            auth_token="TOKEN-DELAY-EXP-02",
+            quote_source="delay",
+            manual_ref_price=D("626.50"),
+            manual_ref_time=NOW_OK - timedelta(seconds=5),
+        ),
+        engine=NS(),
+        trade_client=t_exp,
+        quote_client=q_exp,
+        account=LIVE_ACCOUNT,
+        now=lambda: NOW_OK,
+        sleep=lambda _s: None,
+        hostname=PROD_HOST,
+    )
+    assert res_rec.status == "recovery_required"
+    assert len(t_exp.placed) == 2

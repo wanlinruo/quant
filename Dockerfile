@@ -35,7 +35,9 @@ RUN uv sync --locked --no-dev
 COPY --from=web /web/dist ./web/dist
 
 RUN useradd --create-home --uid 1000 quant \
-    && mkdir -p /data/parquet && chown -R quant:quant /data
+    && mkdir -p /data/parquet /data/stage-c-smoke \
+    && chmod 700 /data/stage-c-smoke \
+    && chown -R quant:quant /data
 USER quant
 
 EXPOSE 8501

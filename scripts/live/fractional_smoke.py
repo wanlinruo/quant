@@ -41,11 +41,12 @@ from types import FrameType
 from typing import Any, TextIO
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.orm import Session
 
-from quant.broker.tiger import BrokerError, TigerBroker, _encode_qty, make_clients
+from quant.broker.tiger import BrokerError, QuoteSource, TigerBroker, _encode_qty, make_clients
 from quant.core.calendar import TradingCalendar, get_calendar
 from quant.core.models import (
     FractionalSupport,
@@ -87,9 +88,27 @@ CLOSE_BUFFER = timedelta(minutes=60)
 MIN_FULL_SESSION = timedelta(hours=6)
 MAX_QUOTE_AGE_SECONDS = 60
 MAX_REF_DIVERGENCE = Decimal("0.01")
+MAX_DELAY_QUOTE_AGE_SECONDS = 1800
+MAX_DELAY_FUTURE_SKEW_SECONDS = 60
+MAX_DELAY_DIVERGENCE = Decimal("0.02")
+MAX_MANUAL_REF_AGE_SECONDS = 60
+MAX_MANUAL_REF_FUTURE_SKEW_SECONDS = 5
+VALID_QUOTE_SOURCES = ("realtime", "delay")
+_BROKER_QUOTE_SOURCE_MAP: dict[str, QuoteSource] = {
+    "realtime": "realtime",
+    "delay": "delayed",
+}
 DEFAULT_POLL_SECONDS = 3.0
 DEFAULT_TIMEOUT_SECONDS = 120.0
-DEFAULT_STATE_DIR = Path("/opt/quant/data/stage-c-smoke")
+DEFAULT_STATE_DIR = Path("/data/stage-c-smoke")
+
+
+@dataclass(frozen=True)
+class VerifiedQuote:
+    """经校验的单次行情结果与独立可持久化证据。"""
+
+    effective_ref_price: Decimal
+    evidence: dict[str, Any]
 
 
 class SmokeGuardError(RuntimeError):
@@ -104,7 +123,9 @@ class SmokeConfig:
     expected_account: str
     expected_host: str
     max_notional_usd: Decimal = HARD_MAX_NOTIONAL_USD
+    quote_source: str = "realtime"
     manual_ref_price: Decimal | None = None
+    manual_ref_time: datetime | None = None
     state_dir: Path = DEFAULT_STATE_DIR
     allow_custom_state_dir: bool = False
     poll_seconds: float = DEFAULT_POLL_SECONDS
@@ -209,6 +230,20 @@ def validate_pre_broker_env(
         )
     if not cfg.expected_account.strip():
         raise SmokeGuardError("必须提供 --expected-account 以校验完整实盘账号")
+    if cfg.quote_source not in VALID_QUOTE_SOURCES:
+        raise SmokeGuardError(f"非法行情源 {cfg.quote_source!r}，仅允许 {VALID_QUOTE_SOURCES}")
+    if cfg.quote_source == "realtime" and cfg.manual_ref_time is not None:
+        raise SmokeGuardError("realtime 行情源不允许传入 --manual-ref-time（仅 delay 模式使用）")
+    if cfg.quote_source == "delay":
+        if cfg.manual_ref_price is None:
+            raise SmokeGuardError("delay 行情源必须提供 --manual-ref-price（人工核对的当前现价）")
+        if cfg.manual_ref_time is None:
+            raise SmokeGuardError(
+                "delay 行情源必须提供 --manual-ref-time（ISO-8601 带时区核价时间）"
+            )
+        parse_positive_price(cfg.manual_ref_price, "manual_ref_price")
+        if cfg.manual_ref_time.tzinfo is None:
+            raise SmokeGuardError("--manual-ref-time 必须包含时区信息")
 
     if cfg.execute:
         if not cfg.confirm_live_smoke:
@@ -364,6 +399,201 @@ def fetch_verified_realtime_price(
                 f"实时行情 {rt_price} 与人工参考价 {m_price} 偏差 {diff:.2%} 超过 1%"
             )
     return rt_price
+
+
+def validate_manual_ref_freshness(manual_ref_time: datetime | None, now_utc: datetime) -> float:
+    """校验人工核对现价的采集时间仍在保守有效期内（-5s <= age <= 60s）。"""
+    if manual_ref_time is None or manual_ref_time.tzinfo is None:
+        raise SmokeGuardError("delay 模式必须提供带时区的 --manual-ref-time")
+    if now_utc.tzinfo is None:
+        raise SmokeGuardError("当前时间必须带时区")
+    age = (now_utc - manual_ref_time.astimezone(UTC)).total_seconds()
+    if age < -MAX_MANUAL_REF_FUTURE_SKEW_SECONDS:
+        raise SmokeGuardError(
+            f"人工核价时间超前当前时间 {-age:.1f}s"
+            f"（超过容差 {MAX_MANUAL_REF_FUTURE_SKEW_SECONDS}s）"
+        )
+    if age > MAX_MANUAL_REF_AGE_SECONDS:
+        raise SmokeGuardError(
+            f"人工核对现价已过期（距核价已过 {age:.1f}s > {MAX_MANUAL_REF_AGE_SECONDS}s），"
+            "禁止继续使用旧价格"
+        )
+    return age
+
+
+def _parse_strict_halted_zero(raw_halted: Any) -> int:
+    """严格校验延迟行情 halted 字段为合法零值（拒绝 bytes/容器/字符串/NaN/非零 Decimal）。"""
+    import numbers
+
+    if isinstance(raw_halted, (bool, np.bool_)):
+        if bool(raw_halted):
+            raise SmokeGuardError(f"{SYMBOL} 延迟行情显示停牌（halted=True）")
+        return 0
+    if raw_halted is None or isinstance(raw_halted, (str, bytes, bytearray)):
+        raise SmokeGuardError(f"{SYMBOL} 延迟行情 halted 状态异常：{raw_halted!r}")
+    if isinstance(raw_halted, Decimal):
+        if not raw_halted.is_finite() or raw_halted != 0:
+            raise SmokeGuardError(f"{SYMBOL} 延迟行情 halted 非零：{raw_halted!r}")
+        return 0
+    if isinstance(raw_halted, numbers.Integral):
+        if int(raw_halted) != 0:
+            raise SmokeGuardError(f"{SYMBOL} 延迟行情 halted 非零：{raw_halted!r}")
+        return 0
+    if isinstance(raw_halted, numbers.Real):
+        fval = float(raw_halted)
+        if not math.isfinite(fval) or fval != 0.0:
+            raise SmokeGuardError(f"{SYMBOL} 延迟行情显示停牌或状态异常（halted={raw_halted!r}）")
+        return 0
+    raise SmokeGuardError(f"{SYMBOL} 延迟行情 halted 类型非法：{type(raw_halted).__name__}")
+
+
+def _parse_strict_ms_timestamp(raw_ts: Any, label: str) -> tuple[int, datetime]:
+    """严格校验正有限 13 位整数毫秒时间戳（拒绝 bytes/str/bool/非整数/溢出/容器）。"""
+    import numbers
+
+    if raw_ts is None or isinstance(raw_ts, (bool, np.bool_, str, bytes, bytearray)):
+        raise SmokeGuardError(f"{label} 缺少合法毫秒时间戳：{raw_ts!r}")
+    ts_ms: int
+    if isinstance(raw_ts, numbers.Integral):
+        ts_ms = int(raw_ts)
+    elif isinstance(raw_ts, Decimal):
+        if not raw_ts.is_finite() or raw_ts != int(raw_ts):
+            raise SmokeGuardError(f"{label} 时间戳必须为精确整数毫秒：{raw_ts!r}")
+        ts_ms = int(raw_ts)
+    elif isinstance(raw_ts, numbers.Real):
+        try:
+            fval = float(raw_ts)
+        except OverflowError as e:
+            raise SmokeGuardError(f"{label} 时间戳溢出：{raw_ts!r}") from e
+        if not math.isfinite(fval) or not fval.is_integer():
+            raise SmokeGuardError(f"{label} 时间戳必须为正整数毫秒：{raw_ts!r}")
+        ts_ms = int(fval)
+    else:
+        raise SmokeGuardError(f"{label} 时间戳类型非法：{type(raw_ts).__name__}")
+    if not (1_000_000_000_000 <= ts_ms < 10_000_000_000_000):
+        raise SmokeGuardError(f"{label} 时间戳量级异常（需 13 位毫秒）：{ts_ms}")
+    return ts_ms, datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
+
+
+def fetch_verified_delay_quote(
+    quote_client: Any,
+    *,
+    now_fn: Callable[[], datetime],
+    cal: TradingCalendar,
+    trade_date: date,
+    manual_ref_price: Decimal | None,
+    manual_ref_time: datetime | None,
+) -> VerifiedQuote:
+    """显式 delay 模式：延迟行情（get_stock_delay_briefs）与人工核对现价双源交叉校验。"""
+    if manual_ref_price is None:
+        raise SmokeGuardError("delay 模式必须提供 --manual-ref-price")
+    m_price = parse_positive_price(manual_ref_price, "manual_ref_price")
+    validate_manual_ref_freshness(manual_ref_time, now_fn())
+    assert manual_ref_time is not None
+
+    df = quote_client.get_stock_delay_briefs([SYMBOL])
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        raise SmokeGuardError("延迟行情返回空，拒绝提交")
+    if df.columns.duplicated().any():
+        raise SmokeGuardError("延迟行情包含重复列名，拒绝提交")
+    required_cols = ("symbol", "close", "time", "halted")
+    missing_cols = [c for c in required_cols if c not in df.columns]
+    if missing_cols:
+        raise SmokeGuardError(f"延迟行情缺少必要列：{missing_cols}")
+    if len(df) != 1:
+        raise SmokeGuardError(f"延迟行情必须恰好返回 1 行 {SYMBOL}，实际 {len(df)} 行")
+    row = df.iloc[0]
+    if str(row["symbol"]) != SYMBOL:
+        raise SmokeGuardError(f"延迟行情标的异常：期望 {SYMBOL}，实际 {row['symbol']!r}")
+
+    halted_val = _parse_strict_halted_zero(row["halted"])
+    ts_ms, quote_dt = _parse_strict_ms_timestamp(row["time"], "延迟行情")
+
+    checked_now = now_fn()
+    manual_age = validate_manual_ref_freshness(manual_ref_time, checked_now)
+    quote_age = (checked_now - quote_dt).total_seconds()
+    if quote_age < -MAX_DELAY_FUTURE_SKEW_SECONDS:
+        raise SmokeGuardError(
+            f"延迟行情时间戳超前当前时间 {-quote_age:.1f}s（容差 {MAX_DELAY_FUTURE_SKEW_SECONDS}s）"
+        )
+    if quote_age > MAX_DELAY_QUOTE_AGE_SECONDS:
+        raise SmokeGuardError(
+            f"延迟行情已过期（延迟 {quote_age:.1f}s > {MAX_DELAY_QUOTE_AGE_SECONDS}s）"
+        )
+
+    quote_et = quote_dt.astimezone(ET)
+    if quote_et.date() != trade_date:
+        raise SmokeGuardError(
+            f"延迟行情交易日不匹配：行情 {quote_et.date()} != 授权交易日 {trade_date}"
+        )
+    session_open = cal.session_open(trade_date).astimezone(ET)
+    session_close = cal.session_close(trade_date).astimezone(ET)
+    if not (session_open <= quote_et < session_close):
+        raise SmokeGuardError(
+            f"延迟行情时间 {quote_et:%H:%M:%S} ET 不在常规交易时段 "
+            f"{session_open:%H:%M}–{session_close:%H:%M} ET 内"
+        )
+
+    raw_close = row["close"]
+    if raw_close is None or pd.isna(raw_close):
+        raise SmokeGuardError("延迟行情缺少 close 价格")
+    delay_price = parse_positive_price(str(raw_close), "delay close")
+
+    divergence = abs(m_price - delay_price) / delay_price
+    if divergence > MAX_DELAY_DIVERGENCE:
+        raise SmokeGuardError(
+            f"人工参考价 {m_price} 与延迟行情 {delay_price} 偏差 {divergence:.2%} "
+            f"超过上限 {MAX_DELAY_DIVERGENCE:.0%}，拒绝提交"
+        )
+
+    evidence = {
+        "quote_source": "delay",
+        "delay_price": str(delay_price),
+        "quote_time_ms": ts_ms,
+        "quote_age_seconds": round(quote_age, 1),
+        "halted": halted_val,
+        "manual_ref_price": str(m_price),
+        "manual_ref_time": manual_ref_time.astimezone(UTC).isoformat(),
+        "manual_ref_age_seconds": round(manual_age, 1),
+        "divergence": str(divergence.quantize(Decimal("0.000001"))),
+        "effective_ref_price": str(m_price),
+    }
+    return VerifiedQuote(effective_ref_price=m_price, evidence=evidence)
+
+
+def fetch_verified_quote(
+    quote_client: Any,
+    *,
+    cfg: SmokeConfig,
+    now_fn: Callable[[], datetime],
+    cal: TradingCalendar,
+    trade_date: date,
+) -> VerifiedQuote:
+    """按显式 --quote-source 获取并校验行情，严禁静默回退。"""
+    if cfg.quote_source == "realtime":
+        rt_px = fetch_verified_realtime_price(
+            quote_client, now_utc=now_fn(), manual_ref_price=cfg.manual_ref_price
+        )
+        return VerifiedQuote(
+            effective_ref_price=rt_px,
+            evidence={
+                "quote_source": "realtime",
+                "effective_ref_price": str(rt_px),
+                "manual_ref_price": str(cfg.manual_ref_price)
+                if cfg.manual_ref_price is not None
+                else None,
+            },
+        )
+    if cfg.quote_source == "delay":
+        return fetch_verified_delay_quote(
+            quote_client,
+            now_fn=now_fn,
+            cal=cal,
+            trade_date=trade_date,
+            manual_ref_price=cfg.manual_ref_price,
+            manual_ref_time=cfg.manual_ref_time,
+        )
+    raise SmokeGuardError(f"非法行情源 {cfg.quote_source!r}，仅允许 {VALID_QUOTE_SOURCES}")
 
 
 def build_and_verify_sdk_order(
@@ -650,18 +880,32 @@ def _fsync_dir(path: Path) -> None:
 class SmokeStateStore:
     """受控持久化目录 + 跨进程文件互斥锁 + 跨日账户级未决索引 + 原子持久化写入。"""
 
-    def __init__(self, state_dir: Path, account: str, trade_date: date) -> None:
-        self._dir = self._ensure_secure_dir(state_dir)
+    def __init__(
+        self,
+        state_dir: Path,
+        account: str,
+        trade_date: date,
+        *,
+        strict_mode: bool = False,
+        require_mount: bool = False,
+    ) -> None:
+        self._dir = self._ensure_secure_dir(
+            state_dir, strict_mode=strict_mode, require_mount=require_mount
+        )
         acct_tag = _account_hash(account)
         self._lock_path = self._dir / f"smoke-{acct_tag}.lock"
         self._index_path = self._dir / f"smoke-{acct_tag}-index.json"
         self.state_path = self._dir / f"smoke-{acct_tag}-{trade_date.isoformat()}.json"
 
     @staticmethod
-    def _ensure_secure_dir(path: Path) -> Path:
+    def _ensure_secure_dir(
+        path: Path, *, strict_mode: bool = False, require_mount: bool = False
+    ) -> Path:
         if path.is_symlink():
             raise SmokeGuardError(f"状态目录不得为符号链接：{path}")
         if not path.exists():
+            if strict_mode:
+                raise SmokeGuardError(f"实盘严格模式禁止自动创建缺失的状态目录：{path}")
             path.mkdir(parents=True, mode=0o700, exist_ok=True)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -669,7 +913,14 @@ class SmokeStateStore:
         if st.st_uid != os.getuid():
             raise SmokeGuardError(f"状态目录属主与当前用户不一致：{path}")
         if stat.S_IMODE(st.st_mode) != 0o700:
+            if strict_mode or path == DEFAULT_STATE_DIR:
+                mode_str = oct(stat.S_IMODE(st.st_mode))
+                raise SmokeGuardError(f"状态目录权限必须严格为 0700（实际 {mode_str}）：{path}")
             os.chmod(path, 0o700)
+        if require_mount and not os.path.ismount(path):
+            raise SmokeGuardError(
+                f"实盘状态目录 {path} 不是独立持久化挂载点（防止容器重建丢失状态），拒绝执行"
+            )
         return path
 
     @contextmanager
@@ -985,14 +1236,24 @@ def run_fractional_smoke(
     trade_date = validate_trading_window(now_utc, cal)
 
     # 3. 跨进程文件锁 + 账户级跨日未决索引校验 + 与 scheduler-live 共享 DB advisory lock
-    store = SmokeStateStore(cfg.state_dir, verified_account, trade_date)
+    strict_dir = cfg.execute and not cfg.allow_custom_state_dir
+    store = SmokeStateStore(
+        cfg.state_dir,
+        verified_account,
+        trade_date,
+        strict_mode=strict_dir,
+        require_mount=strict_dir,
+    )
+    broker_quote_source = _BROKER_QUOTE_SOURCE_MAP.get(cfg.quote_source)
+    if broker_quote_source is None:
+        raise SmokeGuardError(f"非法行情源 {cfg.quote_source!r}")
     with store.acquire_lock(), _maybe_scheduler_locks(engine, trade_date):
         broker = TigerBroker(
             "live",
             verified_account,
             trade_client,
             quote_client,
-            quote_source="realtime",
+            quote_source=broker_quote_source,
             allow_fractional=True,
         )
         ok_state, reason, existing, recovery_path = store.check_no_unresolved_or_closed_today(
@@ -1040,10 +1301,11 @@ def run_fractional_smoke(
             )
         _check_positions_equal(db_snap.expected_live_positions, pos_before)
 
-        # 6. 单次实时行情获取与校验
-        ref_price = fetch_verified_realtime_price(
-            quote_client, now_utc=now_fn(), manual_ref_price=cfg.manual_ref_price
+        # 6. 单次行情获取与校验（按显式 --quote-source，绝不静默回退）
+        q_c1 = fetch_verified_quote(
+            quote_client, cfg=cfg, now_fn=now_fn, cal=cal, trade_date=trade_date
         )
+        ref_price = q_c1.effective_ref_price
         cancel_price = round_limit_price(ref_price, Side.BUY, Decimal("1") - CANCEL_DISCOUNT)
         buy_price = round_limit_price(ref_price, Side.BUY, Decimal("1") + LIMIT_OFFSET)
         sell_price = round_limit_price(ref_price, Side.SELL, Decimal("1") - LIMIT_OFFSET)
@@ -1086,11 +1348,21 @@ def run_fractional_smoke(
             "account": masked,
             "cash": str(acct_before.cash),
             "net_liquidation": str(acct_before.net_liquidation),
+            "quote_source": cfg.quote_source,
             "ref_price": str(ref_price),
         }
+        if cfg.quote_source == "delay":
+            before_summary["delay_price"] = str(q_c1.evidence["delay_price"])
+            before_summary["divergence"] = str(q_c1.evidence["divergence"])
         if not cfg.execute:
+            extra_quote = (
+                f" source=delay delay_px={q_c1.evidence['delay_price']} "
+                f"age={q_c1.evidence['quote_age_seconds']}s div={q_c1.evidence['divergence']}"
+                if cfg.quote_source == "delay"
+                else " source=realtime"
+            )
             msg = (
-                f"DRY-RUN 预检通过：account={masked} ref={ref_price} "
+                f"DRY-RUN 预检通过：account={masked}{extra_quote} ref={ref_price} "
                 f"C2={cancel_req.qty}@{cancel_price} (max_comm={preview_c2_dry['max_commission']}) "
                 f"C3={buy_req.qty}@{buy_price} (max_comm={preview_c3_dry['max_commission']}) "
                 f"C4={sell_req.qty}@{sell_price}"
@@ -1131,12 +1403,17 @@ def run_fractional_smoke(
         except ValueError:
             prev_int = prev_term = None
 
-        def _prepare_and_submit(step_name: str, req: OrderRequest) -> str:
+        def _prepare_and_submit(
+            step_name: str, req: OrderRequest, quote_evidence: dict[str, Any]
+        ) -> str:
             nonlocal active_step, active_order_id
             if stop_requested:
                 raise SmokeGuardError(f"收到中断信号，拒绝进入步骤 {step_name}")
-            # 每笔提交前重新检查交易窗口、数据库开关与运行中任务
-            validate_trading_window(now_fn(), cal)
+            # 每笔提交前重新检查交易窗口、数据库开关、运行中任务与人工报价时效
+            now_check = now_fn()
+            validate_trading_window(now_check, cal)
+            if cfg.quote_source == "delay":
+                validate_manual_ref_freshness(cfg.manual_ref_time, now_check)
             assert_db_precheck(read_db_precheck(engine, trade_date), trade_date)
             check_order_allowed("live", "tiger", verified_account)
 
@@ -1149,6 +1426,7 @@ def run_fractional_smoke(
             step_rec: dict[str, Any] = {
                 "client_order_id": req.client_order_id,
                 "state": "INTENT_PERSISTED",
+                "quote_evidence": {**quote_evidence, "limit_price": str(req.limit_price)},
                 "wire": wire_summary,
                 "preview": preview_summary,
                 "ownership_verified": False,
@@ -1161,9 +1439,23 @@ def run_fractional_smoke(
             step_rec["state"] = "SUBMITTING"
             store.save_state(state)
 
-            # 在 SUBMITTING 持久化之后、紧邻 place_order 前执行最终数据库开关与中断标志复检
+            # 在 SUBMITTING 持久化之后、紧邻 place_order 前：先做 DB 复检，再做最终时效复检
             try:
                 assert_db_precheck(read_db_precheck(engine, trade_date), trade_date)
+                final_now = now_fn()
+                if validate_trading_window(final_now, cal) != trade_date:
+                    raise SmokeGuardError("提交前交易日发生切换，拒绝提交")
+                if cfg.quote_source == "delay":
+                    validate_manual_ref_freshness(cfg.manual_ref_time, final_now)
+                    q_ms = quote_evidence.get("quote_time_ms")
+                    if isinstance(q_ms, int):
+                        q_dt = datetime.fromtimestamp(q_ms / 1000.0, tz=UTC)
+                        q_age = (final_now - q_dt).total_seconds()
+                        if q_age > MAX_DELAY_QUOTE_AGE_SECONDS:
+                            raise SmokeGuardError(
+                                f"提交前延迟行情已过期"
+                                f"（{q_age:.1f}s > {MAX_DELAY_QUOTE_AGE_SECONDS}s）"
+                            )
                 if stop_requested:
                     raise SmokeGuardError(f"提交前最终复检收到中断信号，中止步骤 {step_name}")
             except Exception:
@@ -1196,8 +1488,8 @@ def run_fractional_smoke(
         closed_ok = False
         try:
             # ---- C2：撤单冒烟（第一笔，0.0100 股，先核实归属再撤单） ----
-            ref_c2 = fetch_verified_realtime_price(
-                quote_client, now_utc=now_fn(), manual_ref_price=cfg.manual_ref_price
+            q_c2 = fetch_verified_quote(
+                quote_client, cfg=cfg, now_fn=now_fn, cal=cal, trade_date=trade_date
             )
             c2_req = OrderRequest(
                 client_order_id=cancel_req.client_order_id,
@@ -1205,9 +1497,11 @@ def run_fractional_smoke(
                 side=Side.BUY,
                 qty=CANCEL_TEST_QTY,
                 order_type=OrderType.LIMIT,
-                limit_price=round_limit_price(ref_c2, Side.BUY, Decimal("1") - CANCEL_DISCOUNT),
+                limit_price=round_limit_price(
+                    q_c2.effective_ref_price, Side.BUY, Decimal("1") - CANCEL_DISCOUNT
+                ),
             )
-            c2_id = _prepare_and_submit("c2_cancel", c2_req)
+            c2_id = _prepare_and_submit("c2_cancel", c2_req, q_c2.evidence)
             c2_rec = state["orders"]["c2_cancel"]
 
             # 先在内存中核验完整归属再持久化；发生归属冲突绝不自动撤单
@@ -1266,12 +1560,20 @@ def run_fractional_smoke(
                     f"C2 撤单测试未满足 CANCELLED 且 0 成交（实际 {c2_st.state.value} "
                     f"filled={format_qty(c2_st.filled_qty)}），停止后续正常买入"
                 )
+            if broker.get_open_orders():
+                raise SmokeGuardError("C2 撤单后仍存在活动挂单，停止进入正常买入")
+            pos_after_c2 = _fetch_positions_strict(broker, trade_client)
+            if SYMBOL in pos_after_c2 and pos_after_c2[SYMBOL].qty != 0:
+                raise SmokeGuardError(
+                    f"C2 撤单后检测到 {SYMBOL}={format_qty(pos_after_c2[SYMBOL].qty)} 股，"
+                    "停止进入正常买入"
+                )
 
-            # ---- C3：正常碎股买入（第二笔，0.0200 股，重新取实时价并预览） ----
+            # ---- C3：正常碎股买入（第二笔，0.0200 股，重新取价并预览） ----
             state["phase"] = "C3_BUY"
             store.save_state(state)
-            ref_c3 = fetch_verified_realtime_price(
-                quote_client, now_utc=now_fn(), manual_ref_price=cfg.manual_ref_price
+            q_c3 = fetch_verified_quote(
+                quote_client, cfg=cfg, now_fn=now_fn, cal=cal, trade_date=trade_date
             )
             c3_req = OrderRequest(
                 client_order_id=buy_req.client_order_id,
@@ -1279,9 +1581,11 @@ def run_fractional_smoke(
                 side=Side.BUY,
                 qty=BUY_QTY,
                 order_type=OrderType.LIMIT,
-                limit_price=round_limit_price(ref_c3, Side.BUY, Decimal("1") + LIMIT_OFFSET),
+                limit_price=round_limit_price(
+                    q_c3.effective_ref_price, Side.BUY, Decimal("1") + LIMIT_OFFSET
+                ),
             )
-            c3_id = _prepare_and_submit("c3_buy", c3_req)
+            c3_id = _prepare_and_submit("c3_buy", c3_req, q_c3.evidence)
             c3_rec = state["orders"]["c3_buy"]
             c3_st, c3_last_receipt = _poll_until_terminal(
                 broker=broker,
@@ -1330,11 +1634,11 @@ def run_fractional_smoke(
             c3_rec["state"] = "POSITION_VERIFIED"
             store.save_state(state)
 
-            # ---- C4：卖出闭环（第三笔，精确 0.0200 股，重新取实时价并预览后提交） ----
+            # ---- C4：卖出闭环（第三笔，精确 0.0200 股，重新取价并预览后提交） ----
             state["phase"] = "C4_SELL"
             store.save_state(state)
-            ref_c4 = fetch_verified_realtime_price(
-                quote_client, now_utc=now_fn(), manual_ref_price=cfg.manual_ref_price
+            q_c4 = fetch_verified_quote(
+                quote_client, cfg=cfg, now_fn=now_fn, cal=cal, trade_date=trade_date
             )
             c4_req = OrderRequest(
                 client_order_id=sell_req.client_order_id,
@@ -1342,9 +1646,11 @@ def run_fractional_smoke(
                 side=Side.SELL,
                 qty=BUY_QTY,
                 order_type=OrderType.LIMIT,
-                limit_price=round_limit_price(ref_c4, Side.SELL, Decimal("1") - LIMIT_OFFSET),
+                limit_price=round_limit_price(
+                    q_c4.effective_ref_price, Side.SELL, Decimal("1") - LIMIT_OFFSET
+                ),
             )
-            c4_id = _prepare_and_submit("c4_sell", c4_req)
+            c4_id = _prepare_and_submit("c4_sell", c4_req, q_c4.evidence)
             c4_rec = state["orders"]["c4_sell"]
             c4_st, c4_last_receipt = _poll_until_terminal(
                 broker=broker,
@@ -1446,8 +1752,14 @@ def run_fractional_smoke(
                     state["phase"] = "RECOVERY_REQUIRED"
                     if stop_requested:
                         state["interrupted"] = True
-                    with suppress(Exception):
+                    try:
                         store.save_state(state)
+                    except Exception as save_err:
+                        print(
+                            f"CRITICAL: 恢复状态落盘失败（{type(save_err).__name__}），"
+                            f"请立即人工核验状态文件 {store.state_path.name}",
+                            file=stream,
+                        )
             finally:
                 if prev_int is not None:
                     signal.signal(signal.SIGINT, prev_int)
@@ -1481,7 +1793,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"单笔名义金额上限（只能收紧，硬上限 {HARD_MAX_NOTIONAL_USD} USD）",
     )
     parser.add_argument(
-        "--manual-ref-price", default=None, help="可选人工核对的实时参考价（仅交叉校验）"
+        "--quote-source",
+        choices=VALID_QUOTE_SOURCES,
+        default="realtime",
+        help=(
+            "行情源：realtime（默认，绝不静默回退）"
+            "或 delay（须同时传 --manual-ref-price 与 --manual-ref-time）"
+        ),
+    )
+    parser.add_argument(
+        "--manual-ref-price",
+        default=None,
+        help="realtime 模式下可选交叉校验价；delay 模式下必填的当前人工核对现价（作为下单基准）",
+    )
+    parser.add_argument(
+        "--manual-ref-time",
+        default=None,
+        help=(
+            "delay 模式下必填的人工核价时间（ISO-8601 带时区，如 2026-12-18T15:52:00Z，有效期 60s）"
+        ),
     )
     parser.add_argument(
         "--settled-cash-confirmed",
@@ -1495,33 +1825,45 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    settings = load_settings()
-    cfg = SmokeConfig(
-        execute=bool(args.execute),
-        confirm_live_smoke=bool(args.confirm_live_smoke),
-        auth_token=str(args.auth_token),
-        expected_account=str(args.expected_account),
-        expected_host=str(args.expected_host),
-        max_notional_usd=parse_max_notional(args.max_notional_usd),
-        manual_ref_price=(
-            parse_positive_price(args.manual_ref_price, "manual_ref_price")
-            if args.manual_ref_price is not None
-            else None
-        ),
-        state_dir=Path(args.state_dir),
-        settled_cash_confirmed=bool(args.settled_cash_confirmed),
-    )
-    if settings.database_url is None:
-        raise SmokeGuardError("必须配置 QUANT_DATABASE_URL 才能执行数据库只读预检")
-    engine = create_engine(settings.database_url.get_secret_value())
+    expected_account = str(args.expected_account)
     try:
-        res = run_fractional_smoke(settings, cfg, engine=engine)
+        manual_ref_time: datetime | None = None
+        if args.manual_ref_time is not None:
+            try:
+                manual_ref_time = datetime.fromisoformat(str(args.manual_ref_time))
+            except ValueError as e:
+                raise SmokeGuardError(f"非法 --manual-ref-time：{args.manual_ref_time!r}") from e
+            if manual_ref_time.tzinfo is None:
+                raise SmokeGuardError("--manual-ref-time 必须包含时区信息")
+
+        settings = load_settings()
+        cfg = SmokeConfig(
+            execute=bool(args.execute),
+            confirm_live_smoke=bool(args.confirm_live_smoke),
+            auth_token=str(args.auth_token),
+            expected_account=expected_account,
+            expected_host=str(args.expected_host),
+            max_notional_usd=parse_max_notional(args.max_notional_usd),
+            quote_source=str(args.quote_source),
+            manual_ref_price=(
+                parse_positive_price(args.manual_ref_price, "manual_ref_price")
+                if args.manual_ref_price is not None
+                else None
+            ),
+            manual_ref_time=manual_ref_time,
+            state_dir=Path(args.state_dir),
+            settled_cash_confirmed=bool(args.settled_cash_confirmed),
+        )
+        if settings.database_url is None:
+            raise SmokeGuardError("必须配置 QUANT_DATABASE_URL 才能执行数据库只读预检")
+        engine = create_engine(settings.database_url.get_secret_value())
+        try:
+            res = run_fractional_smoke(settings, cfg, engine=engine)
+        finally:
+            engine.dispose()
     except Exception as e:
-        print(_redact(f"ERROR: {type(e).__name__}: {e}", cfg.expected_account), file=sys.stderr)
+        print(_redact(f"ERROR: {type(e).__name__}: {e}", expected_account), file=sys.stderr)
         return 2
-    finally:
-        engine.dispose()
     return 0 if res.status in ("dry_run_ok", "completed", "completed_pending_fees") else 2
 
 
