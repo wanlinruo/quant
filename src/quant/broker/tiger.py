@@ -168,6 +168,32 @@ def _status_name(status: Any) -> str:
     return str(getattr(status, "name", status))
 
 
+def _resolve_order_state(order_id: Any, raw_name: str, qty: Decimal, filled: Decimal) -> OrderState:
+    """结合归一化后的 qty/filled 校验并推导领域订单状态（#151）。
+
+    绕过 tigeropen Order.status 在 quantity_scale != filled_scale 时的 remaining 误算，
+    并对状态与成交数量之间的矛盾采取 fail-closed（抛 BrokerError）。
+    """
+    state = _STATE.get(raw_name)
+    if state is None:
+        raise BrokerError(f"未知订单状态 {raw_name}（订单 {order_id}）")
+    if raw_name == "HELD" and 0 < filled < qty:
+        state = OrderState.PARTIALLY_FILLED
+
+    inconsistent = (
+        (state is OrderState.FILLED and filled != qty)
+        or (state is OrderState.PARTIALLY_FILLED and not (0 < filled < qty))
+        or (raw_name in ("PENDING_NEW", "NEW", "REJECTED") and filled > 0)
+        or (raw_name in ("HELD", "PENDING_CANCEL", "CANCELLED", "EXPIRED") and filled == qty)
+    )
+    if inconsistent:
+        raise BrokerError(
+            f"订单 {order_id} 状态与成交数量不一致：status={raw_name} "
+            f"qty={format_qty(qty)} filled={format_qty(filled)}"
+        )
+    return state
+
+
 def make_clients(settings: Settings) -> tuple[Any, Any, str]:
     """按配置创建 (TradeClient, QuoteClient, account)；配置文件必须为 600 权限。"""
     from tigeropen.quote.quote_client import QuoteClient
@@ -431,19 +457,26 @@ class TigerBroker(Broker):
         log.info("已请求撤单 %s", order_id)
 
     def _to_status(self, o: Any) -> OrderStatus:
-        name = _status_name(o.status)
-        state = _STATE.get(name)
-        if state is None:
-            raise BrokerError(f"未知订单状态 {name}（订单 {o.id}）")
         qty = _decode_scaled(
             o.quantity, getattr(o, "quantity_scale", None), f"订单 {o.id} quantity"
         )
+        if getattr(o, "filled", None) in (None, ""):
+            raise BrokerError(f"订单 {o.id} 缺少成交数量 filled")
         filled = _decode_scaled(o.filled, getattr(o, "filled_scale", None), f"订单 {o.id} filled")
         if qty <= 0 or filled > qty:
             raise BrokerError(
                 f"订单 {o.id} 回报数量异常：qty={format_qty(qty)} filled={format_qty(filled)}"
             )
+        # #151：优先读取 SDK 原始 _status，避免 Order.status 在不同 scale 下把部分成交误判为 FILLED
+        raw_status = getattr(o, "_status", None)
+        name = _status_name(raw_status if raw_status is not None else o.status)
+        state = _resolve_order_state(o.id, name, qty, filled)
         avg = _dec(o.avg_fill_price) if o.avg_fill_price else None
+        avg_valid = avg if avg and avg > 0 else None
+        if state.is_terminal and filled > 0 and avg_valid is None:
+            raise BrokerError(
+                f"订单 {o.id} 已成交 {format_qty(filled)}（{name}）但缺少有效成交均价"
+            )
         limit = _dec(o.limit_price) if o.limit_price else None
         updated = getattr(o, "update_time", None) or o.trade_time or o.order_time
         fee = getattr(o, "commission", None)
@@ -458,7 +491,7 @@ class TigerBroker(Broker):
             state=state,
             updated_at=_ms_to_dt(updated),
             limit_price=limit,
-            avg_fill_price=avg if avg and avg > 0 else None,
+            avg_fill_price=avg_valid,
             reason=str(o.reason or ""),
             commission=abs(fee_dec) if fee_dec is not None and fee_dec.is_finite() else None,
         )
@@ -478,4 +511,6 @@ class TigerBroker(Broker):
             sec_type=SecurityType.STK,
             market=Market.US,
         )
-        return [self._to_status(o) for o in raw or []]
+        if raw is None:
+            raise BrokerError("老虎查询未完成订单返回 None，无法确认无活动订单")
+        return [self._to_status(o) for o in raw]

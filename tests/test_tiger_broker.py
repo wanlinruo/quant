@@ -530,3 +530,228 @@ class TestFractionalTigerBroker:
         )
         got = b_partial.get_quotes([f"S{i:02d}" for i in range(25)])
         assert len(got) == 20 and "S20" not in got and "S00" in got
+
+
+class TestFractionalOrderStatusConsistency:
+    """用真实 tigeropen SDK Order 对象验证混合 scale 状态一致性与 get_open_orders 边界（#151）。"""
+
+    @staticmethod
+    def _sdk_order(
+        *,
+        raw_status: Any,
+        quantity: int,
+        quantity_scale: int | None,
+        filled: int,
+        filled_scale: int | None,
+        order_id: int = 9001,
+    ) -> Any:
+        from tigeropen.common.util.contract_utils import stock_contract
+        from tigeropen.trade.domain.order import Order
+
+        o = Order(
+            account=LIVE,
+            contract=stock_contract(symbol="QQQ", currency="USD"),
+            action="BUY",
+            order_type="LMT",
+            quantity=quantity,
+            limit_price=626.5,
+            filled=filled,
+            avg_fill_price=626.4 if filled else 0,
+            id=order_id,
+            order_time=1761670000000,
+            user_mark="2026-12-18-smokec-QQQ-BUY-1",
+            quantity_scale=quantity_scale,
+            filled_scale=filled_scale,
+        )
+        o.status = raw_status
+        return o
+
+    def test_sdk_mixed_scale_partial_fill_not_misclassified_as_filled(self) -> None:
+        from tigeropen.common.consts import OrderStatus as SdkStatus
+
+        # 复现 tigeropen==3.8.0 缺陷：quantity=2(scale=2, 0.02) vs filled=2(scale=3, 0.002)
+        # SDK 的 o.status 会误报 FILLED，但 TigerBroker 必须还原为 PARTIALLY_FILLED。
+        sdk_order = self._sdk_order(
+            raw_status=SdkStatus.HELD,
+            quantity=2,
+            quantity_scale=2,
+            filled=2,
+            filled_scale=3,
+        )
+        assert sdk_order.status is SdkStatus.FILLED  # 确认 SDK 本身确实存在该误判
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.orders[9001] = sdk_order
+        st = b.get_order("9001")
+        assert st.state is OrderState.PARTIALLY_FILLED
+        assert st.qty == D("0.02")
+        assert st.filled_qty == D("0.002")
+
+    def test_sdk_mixed_scale_cancelled_with_partial_fill(self) -> None:
+        from tigeropen.common.consts import OrderStatus as SdkStatus
+
+        # 委托 0.02 股、成交 0.002 股后撤单：SDK o.status 会把 CANCELLED 错改成 FILLED
+        sdk_order = self._sdk_order(
+            raw_status=SdkStatus.CANCELLED,
+            quantity=2,
+            quantity_scale=2,
+            filled=2,
+            filled_scale=3,
+        )
+        assert sdk_order.status is SdkStatus.FILLED
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.orders[9001] = sdk_order
+        st = b.get_order("9001")
+        assert st.state is OrderState.CANCELLED
+        assert st.qty == D("0.02")
+        assert st.filled_qty == D("0.002")
+
+    def test_sdk_mixed_scale_pending_cancel_with_partial_fill(self) -> None:
+        from tigeropen.common.consts import OrderStatus as SdkStatus
+
+        sdk_order = self._sdk_order(
+            raw_status=SdkStatus.PENDING_CANCEL,
+            quantity=2,
+            quantity_scale=2,
+            filled=2,
+            filled_scale=3,
+        )
+        assert sdk_order.status is SdkStatus.FILLED
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.orders[9001] = sdk_order
+        st = b.get_order("9001")
+        assert st.state is OrderState.SUBMITTED
+        assert st.filled_qty == D("0.002")
+
+    def test_sdk_mixed_scale_full_fill_and_zero_fill_cancel(self) -> None:
+        from tigeropen.common.consts import OrderStatus as SdkStatus
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        # 10*10^-3 == 1*10^-2 == 0.01，不同 scale 但归一化相等且原始状态 FILLED
+        trade.orders[9001] = self._sdk_order(
+            raw_status=SdkStatus.FILLED,
+            quantity=10,
+            quantity_scale=3,
+            filled=1,
+            filled_scale=2,
+        )
+        st = b.get_order("9001")
+        assert st.state is OrderState.FILLED
+        assert st.qty == D("0.01")
+        assert st.filled_qty == D("0.01")
+
+        # 撤单无成交
+        trade.orders[9002] = self._sdk_order(
+            raw_status=SdkStatus.CANCELLED,
+            quantity=1,
+            quantity_scale=2,
+            filled=0,
+            filled_scale=0,
+            order_id=9002,
+        )
+        st2 = b.get_order("9002")
+        assert st2.state is OrderState.CANCELLED
+        assert st2.filled_qty == D("0")
+
+    @pytest.mark.parametrize(
+        ("raw_status_name", "quantity", "quantity_scale", "filled", "filled_scale"),
+        [
+            ("FILLED", 2, 2, 2, 3),  # FILLED 但仅成交 0.002 / 0.02
+            ("FILLED", 2, 2, 0, 0),  # FILLED 但成交为 0
+            ("PARTIALLY_FILLED", 2, 2, 0, 0),  # PARTIALLY_FILLED 但成交为 0
+            ("PARTIALLY_FILLED", 2, 2, 2, 2),  # PARTIALLY_FILLED 但已全成
+            ("HELD", 10, 3, 1, 2),  # HELD 但已全成 0.01 == 0.01
+            ("CANCELLED", 2, 2, 2, 2),  # CANCELLED 但已全成
+            ("EXPIRED", 2, 2, 2, 2),  # EXPIRED 但已全成
+            ("REJECTED", 2, 2, 1, 3),  # REJECTED 但有成交
+            ("NEW", 2, 2, 1, 3),  # NEW 但有成交
+            ("PENDING_CANCEL", 2, 2, 2, 2),  # PENDING_CANCEL 但已全成
+        ],
+    )
+    def test_inconsistent_status_and_qty_raises_broker_error(
+        self,
+        raw_status_name: str,
+        quantity: int,
+        quantity_scale: int,
+        filled: int,
+        filled_scale: int,
+    ) -> None:
+        from tigeropen.common.consts import OrderStatus as SdkStatus
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.orders[9001] = self._sdk_order(
+            raw_status=getattr(SdkStatus, raw_status_name),
+            quantity=quantity,
+            quantity_scale=quantity_scale,
+            filled=filled,
+            filled_scale=filled_scale,
+        )
+        with pytest.raises(BrokerError, match="状态与成交数量不一致"):
+            b.get_order("9001")
+
+    def test_get_open_orders_none_raises_broker_error(self) -> None:
+        b, trade = broker("live", LIVE, allow_fractional=True)
+        trade.get_open_orders = lambda **kw: None  # type: ignore[method-assign,assignment]
+        with pytest.raises(BrokerError, match="None"):
+            b.get_open_orders()
+
+    def test_sdk_parse_order_json_deserialization_and_missing_fields(self) -> None:
+        """覆盖真实 OrdersResponse.parse_order JSON 反序列化及缺失字段保护。"""
+        from tigeropen.trade.response.orders_response import OrdersResponse
+
+        b, trade = broker("live", LIVE, allow_fractional=True)
+
+        def parse(overrides: dict[str, Any]) -> Any:
+            payload: dict[str, Any] = {
+                "id": 9101,
+                "account": LIVE,
+                "symbol": "QQQ",
+                "currency": "USD",
+                "secType": "STK",
+                "market": "US",
+                "action": "BUY",
+                "orderType": "LMT",
+                "totalQuantity": 2,
+                "totalQuantityScale": 2,
+                "filledQuantity": 2,
+                "filledQuantityScale": 3,
+                "limitPrice": 626.5,
+                "avgFillPrice": 626.4,
+                "status": "Submitted",
+                "userMark": "2026-12-18-smokec-QQQ-BUY-1",
+                "openTime": 1761670000000,
+            }
+            payload.update(overrides)
+            return OrdersResponse.parse_order(payload)
+
+        # 1) 真实 JSON 混合 scale 部分成交（Submitted + 0.002/0.02）
+        trade.orders[9101] = parse({"status": "Submitted"})
+        st = b.get_order("9101")
+        assert st.state is OrderState.PARTIALLY_FILLED
+        assert st.qty == D("0.02")
+        assert st.filled_qty == D("0.002")
+
+        # 2) 真实 JSON 混合 scale 撤单带部分成交（数字状态 4 = Cancelled）
+        trade.orders[9101] = parse({"status": 4})
+        st_cancel = b.get_order("9101")
+        assert st_cancel.state is OrderState.CANCELLED
+        assert st_cancel.filled_qty == D("0.002")
+
+        # 3) 真实 JSON 缺失 filledQuantity（null 被 SDK 跳过 -> filled=None）必须拒绝推断为 0
+        trade.orders[9101] = parse({"status": "Cancelled", "filledQuantity": None})
+        with pytest.raises(BrokerError, match="缺少成交数量"):
+            b.get_order("9101")
+
+        # 4) 终态有成交但缺少有效成交均价必须拒绝
+        trade.orders[9101] = parse(
+            {
+                "status": "Filled",
+                "filledQuantity": 2,
+                "filledQuantityScale": 2,
+                "avgFillPrice": 0,
+            }
+        )
+        with pytest.raises(BrokerError, match="缺少有效成交均价"):
+            b.get_order("9101")
