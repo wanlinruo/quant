@@ -106,6 +106,7 @@ services:
       TIGER_PROPS_PATH: /run/tiger-live/
     volumes:
       - parquet:/data/parquet:ro
+      - stage-c-smoke:/data/stage-c-smoke
       - ${TIGER_LIVE_PROPS_DIR:-/nonexistent}:/run/tiger-live:ro
     depends_on:
       postgres:
@@ -184,3 +185,4 @@ networks:
 volumes:
   pgdata:
   parquet:
+  stage-c-smoke:
