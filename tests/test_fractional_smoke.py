@@ -1539,3 +1539,91 @@ def test_delay_mode_full_flow_and_manual_ref_expiry_before_c4(
     )
     assert res_rec.status == "recovery_required"
     assert len(t_exp.placed) == 2
+
+
+def test_preview_order_prime_commission_and_strict_guards() -> None:
+    """#158：兼容综合账户 commission+is_pass、校验 gst/account/负保证金/bool/非法字段组合。"""
+    mod = _load_mod()
+
+    def _run(payload: dict[str, Any], *, order_acct: str = LIVE_ACCOUNT) -> Any:
+        class _T:
+            def preview_order(self, _order: Any) -> dict[str, Any]:
+                return payload
+
+        return mod.verify_broker_preview(_T(), NS(account=order_acct), D("25"))
+
+    # 1) 真实生产实盘综合账户样本（commission=0.06, gst=0.0, is_pass=True）
+    prime = {
+        "account": LIVE_ACCOUNT,
+        "init_margin": 289.25449,
+        "init_margin_before": 287.43853,
+        "margin_currency": "USD",
+        "commission": 0.06,
+        "commission_currency": "USD",
+        "gst": 0.0,
+        "is_pass": True,
+    }
+    res = _run(prime)
+    assert res["max_commission"] == "0.06"
+    assert res["commission"] == "0.06"
+    assert res["gst"] == "0.0"
+    assert res["total_estimated_fee"] == "0.06"
+    assert res["commission_source"] == "commission"
+    assert res["is_pass"] is True
+
+    # 2) 旧格式仅含 max_commission（无 is_pass）保持兼容，且不伪造 is_pass=True
+    legacy = {
+        "init_margin_before": 100.0,
+        "init_margin": 110.0,
+        "margin_currency": "USD",
+        "max_commission": 1.0,
+        "commission_currency": "USD",
+    }
+    res_leg = _run(legacy)
+    assert res_leg["is_pass"] is None
+    assert res_leg["commission_source"] == "max_commission"
+
+    # 3) 综合账户仅 commission 但缺 is_pass，或 is_pass 为非 True 值 -> 拒绝
+    no_pass = {k: v for k, v in prime.items() if k != "is_pass"}
+    with pytest.raises(mod.SmokeGuardError, match="is_pass=True"):
+        _run(no_pass)
+    for bad_pass in (False, None, 1, "true"):
+        with pytest.raises(mod.SmokeGuardError, match="is_pass"):
+            _run({**prime, "is_pass": bad_pass})
+
+    # 4) commission=0 / gst=0 与总费用恰好 5.00 通过；4.99 + 0.02 = 5.01 拒绝
+    assert _run({**prime, "commission": 0, "gst": 0})["total_estimated_fee"] == "0"
+    assert _run({**prime, "commission": 4.99, "gst": 0.01})["total_estimated_fee"] == "5.00"
+    with pytest.raises(mod.SmokeGuardError, match="超出微额阈值"):
+        _run({**prime, "commission": 4.99, "gst": 0.02})
+
+    # 5) 两个佣金字段之一非法（bool/负数），另一个正常 -> 仍拒绝
+    with pytest.raises(mod.SmokeGuardError, match="类型非法"):
+        _run({**prime, "max_commission": False})
+    with pytest.raises(mod.SmokeGuardError, match="为负"):
+        _run({**prime, "max_commission": -0.01})
+
+    # 6) 账号不匹配、显式空白账号/gst、混合字段缺 is_pass、非法字符串/超大整数、脱敏均拒绝
+    with pytest.raises(mod.SmokeGuardError, match="账户不匹配"):
+        _run({**prime, "account": OTHER_SAME_TAIL})
+    with pytest.raises(mod.SmokeGuardError, match="无效空账户"):
+        _run({**prime, "account": " "})
+    with pytest.raises(mod.SmokeGuardError, match="格式非法"):
+        _run({**prime, "gst": " "})
+    with pytest.raises(mod.SmokeGuardError, match="is_pass=True"):
+        _run({**no_pass, "max_commission": 0})
+    with pytest.raises(mod.SmokeGuardError, match="格式非法"):
+        _run({**prime, "commission": "0_._1"})
+    with pytest.raises(mod.SmokeGuardError, match="整数越界"):
+        _run({**prime, "commission": 10**5000})
+    with pytest.raises(mod.SmokeGuardError, match="无法解析"):
+        _run({**prime, "min_commission": "U12345678"})
+    with pytest.raises(mod.SmokeGuardError) as exc_info:
+        _run({**prime, "is_pass": "U12345678"})
+    assert "U12345678" not in str(exc_info.value)
+    with pytest.raises(mod.SmokeGuardError, match="warning_text"):
+        _run({**prime, "warning_text": "some warning"})
+    with pytest.raises(mod.SmokeGuardError, match="为负"):
+        _run({**prime, "init_margin": -1.0})
+    with pytest.raises(mod.SmokeGuardError, match="越界"):
+        _run({**prime, "init_margin": float("nan")})
