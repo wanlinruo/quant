@@ -692,18 +692,59 @@ def build_and_verify_sdk_order(
     return sdk_order, wire_summary
 
 
+_MAX_PREVIEW_MAGNITUDE = Decimal("1e12")
+
+
+def _is_missing_preview_field(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _parse_preview_nonneg_decimal(raw: Any, label: str) -> Decimal:
+    """严格解析预览金额字段为有限非负 Decimal（拒绝 bool/bytes/容器/负数/溢出/下划线字符串）。"""
+    import numbers
+
+    if isinstance(raw, (bool, np.bool_, bytes, bytearray)):
+        raise SmokeGuardError(f"券商预览字段 {label} 类型非法：{type(raw).__name__}")
+    if isinstance(raw, Decimal):
+        val = raw
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or "_" in stripped:
+            raise SmokeGuardError(f"券商预览字段 {label} 格式非法")
+        try:
+            val = Decimal(stripped)
+        except InvalidOperation as e:
+            raise SmokeGuardError(f"券商预览字段 {label} 无法解析") from e
+    elif isinstance(raw, numbers.Integral):
+        iv = int(raw)
+        if iv < 0 or iv > 10**12:
+            raise SmokeGuardError(f"券商预览字段 {label} 整数越界")
+        val = Decimal(iv)
+    elif isinstance(raw, numbers.Real):
+        try:
+            val = Decimal(str(raw))
+        except (InvalidOperation, ValueError) as e:
+            raise SmokeGuardError(f"券商预览字段 {label} 无法解析") from e
+    else:
+        raise SmokeGuardError(f"券商预览字段 {label} 类型非法：{type(raw).__name__}")
+    if not val.is_finite() or val < 0 or val > _MAX_PREVIEW_MAGNITUDE:
+        raise SmokeGuardError(f"券商预览字段 {label} 数值越界或为负")
+    return val
+
+
 def verify_broker_preview(
     trade_client: Any,
     sdk_order: Any,
     max_notional_usd: Decimal,
 ) -> dict[str, Any]:
-    """按 tigeropen==3.8.0 OrderPreviewResponse 真实字段校验券商预览结果。
+    """按 tigeropen==3.8.0 preview_order 真实字段校验券商预览结果（兼容环球与综合账户）。
 
     - 仅接受非空 dict；
     - 存在任何非空 warning_text 立即拒绝；
-    - 校验必须存在的成功字段（init_margin_before / init_margin / max_commission / ccy）；
-    - 校验佣金币种为 USD 且 max_commission <= HARD_MAX_COMMISSION_USD；
-    - 校验保证金增量 (init_margin - init_margin_before) <= max_notional_usd * 1.2（辅助风控）。
+    - 存在 is_pass 或包含 commission 时，is_pass 必须严格为 True；
+    - 存在非 None 的 account 且 sdk_order 含 account 时，要求精确非空匹配；
+    - 兼容 max_commission（环球）与 commission（综合）及 gst，校验总费用上限；
+    - 校验保证金均非负、币种均为 USD、保证金增量 <= max_notional_usd * 1.2。
     """
     preview_fn = getattr(trade_client, "preview_order", None)
     if not callable(preview_fn):
@@ -716,18 +757,41 @@ def verify_broker_preview(
 
     warning = preview.get("warning_text")
     if warning is not None and str(warning).strip():
-        raise SmokeGuardError(f"券商 preview_order 拒绝下单（warning_text）：{warning}")
+        raise SmokeGuardError("券商 preview_order 返回非空 warning_text，拒绝下单")
 
-    required = (
+    if "is_pass" in preview and preview["is_pass"] is not True:
+        raise SmokeGuardError(
+            f"券商 preview_order 未通过校验（is_pass 类型={type(preview['is_pass']).__name__}）"
+        )
+
+    order_acct = getattr(sdk_order, "account", None)
+    if "account" in preview and preview["account"] is not None:
+        raw_acct = preview["account"]
+        if isinstance(raw_acct, (bool, np.bool_, bytes, bytearray)) or not str(raw_acct).strip():
+            raise SmokeGuardError("券商 preview_order 返回无效空账户")
+        if not _is_missing_preview_field(order_acct) and str(raw_acct) != str(order_acct):
+            raise SmokeGuardError(
+                f"券商 preview_order 返回账户与下单账户不匹配（{mask_account(str(raw_acct))}）"
+            )
+
+    required_base = (
         "init_margin_before",
         "init_margin",
         "margin_currency",
-        "max_commission",
         "commission_currency",
     )
-    missing = [k for k in required if preview.get(k) in (None, "")]
+    missing = [k for k in required_base if _is_missing_preview_field(preview.get(k))]
     if missing:
         raise SmokeGuardError(f"券商 preview_order 缺少必要成功字段：{missing}")
+
+    has_max_comm = not _is_missing_preview_field(preview.get("max_commission"))
+    has_comm = not _is_missing_preview_field(preview.get("commission"))
+    if not has_max_comm and not has_comm:
+        raise SmokeGuardError(
+            "券商 preview_order 缺少费用字段（需至少包含 max_commission 或 commission）"
+        )
+    if has_comm and preview.get("is_pass") is not True:
+        raise SmokeGuardError("包含 commission 的 preview_order 必须显式 is_pass=True")
 
     margin_ccy = str(preview["margin_currency"]).upper()
     if margin_ccy != "USD":
@@ -736,31 +800,61 @@ def verify_broker_preview(
     if comm_ccy != "USD":
         raise SmokeGuardError(f"券商预览佣金币种非 USD：{comm_ccy!r}")
 
-    try:
-        margin_before = Decimal(str(preview["init_margin_before"]))
-        margin_after = Decimal(str(preview["init_margin"]))
-        max_comm = Decimal(str(preview["max_commission"]))
-    except InvalidOperation as e:
-        raise SmokeGuardError(f"券商预览金额字段无法解析：{e}") from e
-    if not (margin_before.is_finite() and margin_after.is_finite() and max_comm.is_finite()):
-        raise SmokeGuardError("券商预览金额字段包含非有限值")
-    if max_comm < 0 or max_comm > HARD_MAX_COMMISSION_USD:
-        raise SmokeGuardError(
-            f"券商预览最高佣金 {max_comm} USD 超出微额阈值 {HARD_MAX_COMMISSION_USD} USD"
+    margin_before = _parse_preview_nonneg_decimal(
+        preview["init_margin_before"], "init_margin_before"
+    )
+    margin_after = _parse_preview_nonneg_decimal(preview["init_margin"], "init_margin")
+
+    comm_candidates: list[Decimal] = []
+    parsed_max_comm: Decimal | None = None
+    parsed_comm: Decimal | None = None
+    if has_max_comm:
+        parsed_max_comm = _parse_preview_nonneg_decimal(preview["max_commission"], "max_commission")
+        comm_candidates.append(parsed_max_comm)
+    if has_comm:
+        parsed_comm = _parse_preview_nonneg_decimal(preview["commission"], "commission")
+        comm_candidates.append(parsed_comm)
+    est_comm = max(comm_candidates)
+
+    parsed_min_comm = ""
+    if "min_commission" in preview and preview["min_commission"] is not None:
+        parsed_min_comm = str(
+            _parse_preview_nonneg_decimal(preview["min_commission"], "min_commission")
         )
+
+    gst_val = Decimal("0")
+    if "gst" in preview and preview["gst"] is not None:
+        gst_val = _parse_preview_nonneg_decimal(preview["gst"], "gst")
+    total_est_fee = est_comm + gst_val
+    if total_est_fee > HARD_MAX_COMMISSION_USD:
+        raise SmokeGuardError(
+            f"券商预览最高佣金/预估总费用 {total_est_fee} USD（佣金 {est_comm} + gst {gst_val}）"
+            f"超出微额阈值 {HARD_MAX_COMMISSION_USD} USD"
+        )
+
     margin_delta = margin_after - margin_before
     margin_cap = max_notional_usd * Decimal("1.2")
     if margin_delta > margin_cap:
         raise SmokeGuardError(
             f"券商预览保证金增量 {margin_delta} USD 超过安全上限 {margin_cap} USD"
         )
+    comm_source = (
+        "max_commission+commission"
+        if (has_max_comm and has_comm)
+        else ("max_commission" if has_max_comm else "commission")
+    )
     return {
         "init_margin_before": str(margin_before),
         "init_margin": str(margin_after),
         "margin_delta": str(margin_delta),
-        "min_commission": str(preview.get("min_commission", "")),
-        "max_commission": str(max_comm),
+        "min_commission": parsed_min_comm,
+        "max_commission": str(est_comm),
+        "commission": str(parsed_comm) if parsed_comm is not None else "",
+        "gst": str(gst_val),
+        "total_estimated_fee": str(total_est_fee),
+        "commission_source": comm_source,
         "commission_currency": comm_ccy,
+        "is_pass": preview.get("is_pass"),
     }
 
 
