@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from quant.api.schemas import IntradayOut, IntradayPositionOut, IntradayQuoteOut
 from quant.core.calendar import TradingCalendar
 from quant.db.models import Fill, IntradayQuote, JobRun, PositionSnapshot
+from quant.db.snapshots import latest_snapshot_date
 from quant.market.session import ET, SESSION_TEXT, us_session
 
 STALE = timedelta(minutes=20)  # 全市场一轮约 12 分钟，额外预留新闻与日历请求
@@ -37,9 +38,7 @@ def _positions(
 
     当日盈亏 = 现持股 × 现价 − 隔夜股数 × 昨收 − 今日买入金额 + 今日卖出金额。
     """
-    snap_day = s.scalar(
-        select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
-    )
+    snap_day = latest_snapshot_date(s, mode)
     out.snapshot_date = snap_day
     if snap_day is None:
         out.note += "；暂无持仓基础，无法估算（空仓账户以账户快照为准）"

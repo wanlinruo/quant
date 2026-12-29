@@ -57,6 +57,7 @@ from quant.db.models import (
     PositionSnapshot,
     SystemFlag,
 )
+from quant.db.snapshots import latest_snapshot_date
 from quant.engine.reconcile import halt_reason, trading_enabled, trading_enabled_key
 from quant.jobs.daily import JOBS
 from quant.jobs.scheduler import day_plan, execution_plan
@@ -303,12 +304,7 @@ def _risk(s: Session, mode: str, settings: Settings, today: date) -> list[SysRis
         .limit(1)
     ).first()
     nl = float(acct.net_liquidation) if acct else None
-    last = s.scalars(
-        select(PositionSnapshot.snapshot_date)
-        .where(PositionSnapshot.mode == mode)
-        .order_by(PositionSnapshot.snapshot_date.desc())
-        .limit(1)
-    ).first()
+    last = acct.snapshot_date if acct is not None else latest_snapshot_date(s, mode)
     pos = (
         s.scalars(
             select(PositionSnapshot).where(

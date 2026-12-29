@@ -23,6 +23,7 @@ from quant.broker.base import Broker
 from quant.core.models import AccountSnapshot, Position, check_shares, format_qty
 from quant.core.settings import TRADING_MODES
 from quant.db.models import AccountSnapshotRow, Fill, PositionSnapshot, SystemFlag
+from quant.db.snapshots import latest_snapshot_date
 
 ET = ZoneInfo("America/New_York")
 TRADING_ENABLED = "trading_enabled"
@@ -81,13 +82,7 @@ class ReconcileResult:
 def expected_positions(session: Session, mode: str) -> dict[str, Decimal]:
     """本地应有持仓：以最近一次账户快照日为基准（空仓日 position_snapshots 为 0 行），
     叠加该日之后的成交。仅当无账户快照时兼容回退至最近持仓快照日。"""
-    last = session.scalar(
-        select(func.max(AccountSnapshotRow.snapshot_date)).where(AccountSnapshotRow.mode == mode)
-    )
-    if last is None:
-        last = session.scalar(
-            select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
-        )
+    last = latest_snapshot_date(session, mode)
     qty: dict[str, Decimal] = {}
     if last is not None:
         for p in session.scalars(
