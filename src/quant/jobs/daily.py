@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pandas as pd
 from pydantic import SecretStr
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -55,6 +55,7 @@ from quant.data.universe_bars import (
 )
 from quant.data.validate import DEFAULT_SOURCE_TOLERANCE, Report, compare_sources
 from quant.db.models import AccountSnapshotRow, Fill, PositionSnapshot, Signal
+from quant.db.snapshots import all_latest_holding_symbols, latest_snapshot_date
 from quant.engine.backtester import store_field_loader
 from quant.engine.executor import ET, ExecutionError, Executor
 from quant.engine.reconcile import reconcile, record_snapshot, trading_enabled
@@ -351,9 +352,7 @@ def sync_strategy_extras(ctx: JobContext, d: date) -> tuple[list[str], list[str]
 def earnings_watchlist(session: Session, mode: str, strategy_symbols: Sequence[str]) -> list[str]:
     """需要同步财报日的股票：策略声明的 ∪ 该账户最新持仓 ∪ 该账户最新信号的目标（设计 7.4）。"""
     out = set(strategy_symbols)
-    last_snap = session.scalar(
-        select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
-    )
+    last_snap = latest_snapshot_date(session, mode)
     if last_snap is not None:
         out.update(session.scalars(
             select(PositionSnapshot.symbol).where(
@@ -596,22 +595,11 @@ def _weights_text(weights: dict[str, float]) -> str:
 
 
 def _all_holdings(ctx: JobContext) -> set[str] | None:
-    """各账户（模式）最新持仓快照中的代码；没有数据库时为 None（不知道持仓）。"""
+    """各账户（模式）最新快照日下的持仓代码；空仓模式不回退旧持仓，无数据库时为 None。"""
     if ctx.engine is None:
         return None
     with Session(ctx.engine) as s:
-        latest = (
-            select(PositionSnapshot.mode, func.max(PositionSnapshot.snapshot_date))
-            .group_by(PositionSnapshot.mode)
-            .subquery()
-        )
-        return set(s.scalars(
-            select(PositionSnapshot.symbol).join(
-                latest,
-                (PositionSnapshot.mode == latest.c.mode)
-                & (PositionSnapshot.snapshot_date == latest.c[1]),
-            )
-        ))  # fmt: skip
+        return all_latest_holding_symbols(s)
 
 
 def _key(v: SecretStr | None) -> SecretStr | None:
