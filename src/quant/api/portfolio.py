@@ -96,10 +96,13 @@ def snapshots_of(s: Session, mode: Mode) -> list[PositionSnapshot]:
     )
 
 
-def latest_positions(snaps: Sequence[PositionSnapshot]) -> list[PositionSnapshot]:
+def latest_positions(
+    snaps: Sequence[PositionSnapshot], as_of: date | None = None
+) -> list[PositionSnapshot]:
+    """返回指定快照日（默认最近持仓快照日）的持仓；传入账户最新快照日 as_of 时空仓返回空。"""
     if not snaps:
         return []
-    last = snaps[-1].snapshot_date
+    last = as_of if as_of is not None else snaps[-1].snapshot_date
     return sorted(
         (r for r in snaps if r.snapshot_date == last), key=lambda r: -float(r.market_value)
     )
@@ -209,7 +212,7 @@ def overview(s: Session, mode: Mode, stores: Stores, events: EventCalendar) -> P
     nav = nav_series(s, mode)
     acct = last_account(s, mode)
     snaps = snapshots_of(s, mode)
-    held = latest_positions(snaps)
+    held = latest_positions(snaps, acct.snapshot_date if acct else None)
     sigs = signals_of(s, mode, 1)
     sig = sigs[0] if sigs else None
     det = detail_of(sig)
@@ -343,11 +346,11 @@ def _state(
 
 
 def holdings(s: Session, mode: Mode, stores: Stores, events: EventCalendar) -> list[HoldingRow]:
+    acct = last_account(s, mode)
     snaps = snapshots_of(s, mode)
-    held = latest_positions(snaps)
+    held = latest_positions(snaps, acct.snapshot_date if acct else None)
     if not held:
         return []
-    acct = last_account(s, mode)
     netliq = float(acct.net_liquidation) if acct else None
     sigs = signals_of(s, mode, 1)
     sig = sigs[0] if sigs else None
@@ -389,6 +392,8 @@ def contributions(s: Session, mode: Mode, stores: Stores, period: str) -> list[C
     snaps = snapshots_of(s, mode)
     if not snaps:
         return []
+    acct = last_account(s, mode)
+    last = acct.snapshot_date if acct is not None else snaps[-1].snapshot_date
     qty = (
         pd.DataFrame(
             [(pd.Timestamp(r.snapshot_date), r.symbol, float(r.qty)) for r in snaps],
@@ -397,10 +402,13 @@ def contributions(s: Session, mode: Mode, stores: Stores, period: str) -> list[C
         .pivot_table(index="date", columns="symbol", values="qty", aggfunc="sum")
         .fillna(0)
     )
+    last_ts = pd.Timestamp(last)
+    if last_ts not in qty.index:
+        qty.loc[last_ts] = 0.0
+        qty = qty.sort_index()
     close = pd.DataFrame({sym: _close(stores, str(sym)) for sym in qty.columns})
     if close.empty:
         return []
-    last = snaps[-1].snapshot_date
     start = last if period == "day" else last.replace(day=1)
     pnl = an.contributions(qty, close, start, last)
     sigs = signals_of(s, mode, 1)
@@ -475,7 +483,7 @@ def rebalance_preview(
     sig = sigs[0]
     det, prev = detail_of(sig), detail_of(sigs[1] if len(sigs) > 1 else None)
     netliq = float(acct.net_liquidation)
-    qty = {r.symbol: r.qty for r in latest_positions(snapshots_of(s, mode))}
+    qty = {r.symbol: r.qty for r in latest_positions(snapshots_of(s, mode), acct.snapshot_date)}
     target = {k: float(v) for k, v in sig.target_weights.items()}
     prices = {sym: an.last(_close(stores, sym)) for sym in set(qty) | set(target)}
     orders = an.preview_orders(
