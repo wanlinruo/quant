@@ -124,10 +124,10 @@ def profile(
     periods_qqq = period_returns(qqq, as_of) if as_of and len(qqq) else {}
 
     # 与我的系统的关系（按账户）
-    snaps = snapshots_of(s, mode)
-    held = latest_positions(snaps)
-    order = [r.symbol for r in held]
     acct = last_account(s, mode)
+    snaps = snapshots_of(s, mode)
+    held = latest_positions(snaps, acct.snapshot_date if acct else None)
+    order = [r.symbol for r in held]
     netliq = float(acct.net_liquidation) if acct else None
     pos = next((r for r in held if r.symbol == symbol), None)
     sigs = signals_of(s, mode, RANK_HISTORY)

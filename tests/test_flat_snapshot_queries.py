@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import cast
 
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
-from quant.api import queries
+from quant.api import portfolio, queries
 from quant.api.intraday_view import _positions as intraday_positions
+from quant.api.portfolio import Stores
 from quant.api.schemas import IntradayOut
 from quant.api.system_view import _risk as system_risk
 from quant.core.calendar import get_calendar
 from quant.core.settings import load_settings
+from quant.data.store import ParquetStore
 from quant.db.models import (
     AccountSnapshotRow,
     Base,
@@ -24,10 +27,12 @@ from quant.db.models import (
     Order,
     PositionSnapshot,
     Signal,
+    SystemFlag,
 )
 from quant.db.snapshots import all_latest_holding_symbols, latest_snapshot_date
 from quant.jobs.daily import JobContext, _all_holdings, earnings_watchlist
 from quant.jobs.quotes import _held
+from quant.strategies.events import EventCalendar
 
 D = Decimal
 
@@ -44,6 +49,7 @@ def _make_memory_db() -> Engine:
             Base.metadata.tables[JobRun.__tablename__],
             Base.metadata.tables[IntradayQuote.__tablename__],
             Base.metadata.tables[Signal.__tablename__],
+            Base.metadata.tables[SystemFlag.__tablename__],
         ],
     )
     with Session(eng) as s, s.begin():
@@ -145,5 +151,48 @@ def test_flat_snapshot_queries_and_jobs_do_not_fallback_to_stale_holdings() -> N
             engine = eng
 
         assert _all_holdings(cast(JobContext, _MiniCtx())) == {"AAPL"}
+    finally:
+        eng.dispose()
+
+
+def test_portfolio_views_respect_flat_account_snapshot(tmp_path: Path) -> None:
+    """#171：组合页 overview / holdings / contributions / rebalance_preview 空仓日不显示旧持仓。"""
+    eng = _make_memory_db()
+    stores = Stores(main=ParquetStore(tmp_path), universe=ParquetStore(tmp_path))
+    events = EventCalendar(earnings={}, fomc=())
+    try:
+        with Session(eng) as s:
+            snaps = portfolio.snapshots_of(s, "live")
+            assert portfolio.latest_positions(snaps, date(2026, 12, 24)) == []
+            assert [p.symbol for p in portfolio.latest_positions(snaps, date(2026, 12, 22))] == [
+                "GOOG"
+            ]
+
+            ov = portfolio.overview(s, "live", stores, events)
+            assert ov.as_of == date(2026, 12, 24)
+            assert ov.exposure == 0.0
+            assert ov.top5 is None
+            assert ov.max_single is None
+            assert all(sl.sleeve != "other" for sl in ov.allocation)
+            assert all(sl.actual == 0.0 for sl in ov.allocation if sl.sleeve != "cash")
+
+            assert portfolio.holdings(s, "live", stores, events) == []
+            assert portfolio.contributions(s, "live", stores, "day") == []
+
+            # 加入最新信号后，rebalance_preview 不应再生成旧持仓 GOOG 的卖单
+            s.add(
+                Signal(
+                    mode="live",
+                    strategy="combo",
+                    signal_date=date(2026, 12, 28),
+                    target_weights={},
+                    data_as_of=date(2026, 12, 28),
+                    detail=None,
+                )
+            )
+            s.commit()
+            settings = load_settings()
+            prev = portfolio.rebalance_preview(s, "live", stores, settings.costs, settings.executor)
+            assert prev.rows == []
     finally:
         eng.dispose()
