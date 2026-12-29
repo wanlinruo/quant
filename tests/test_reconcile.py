@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from quant.broker.sim import CostModel, SimBroker
 from quant.core.models import AccountSnapshot, Position
-from quant.db.models import Fill, PositionSnapshot, SystemFlag
+from quant.db.models import AccountSnapshotRow, Base, Fill, PositionSnapshot, SystemFlag
 from quant.engine.reconcile import (
     compare,
     enable_trading,
@@ -189,3 +189,72 @@ def test_compare_fractional_exact_and_diff_format() -> None:
     assert len(mismatches) == 1
     text = str(mismatches[0])
     assert "1.2345" in text and "1.23456" in text and "+0.00006" in text
+
+
+def test_expected_positions_respects_newer_flat_account_snapshot_in_memory() -> None:
+    """#167：空仓基准（仅 account_snapshots 有新日、position_snapshots 为 0 行）不回退旧持仓。"""
+    eng = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        eng,
+        tables=[
+            Base.metadata.tables[AccountSnapshotRow.__tablename__],
+            Base.metadata.tables[PositionSnapshot.__tablename__],
+            Base.metadata.tables[Fill.__tablename__],
+        ],
+    )
+    try:
+        with Session(eng) as s, s.begin():
+            # 12-22 持有旧仓位
+            s.add(
+                AccountSnapshotRow(
+                    snapshot_date=date(2026, 12, 22),
+                    mode="live",
+                    cash=D("2367.11"),
+                    net_liquidation=D("3285.82"),
+                )
+            )
+            s.add(
+                PositionSnapshot(
+                    snapshot_date=date(2026, 12, 22),
+                    mode="live",
+                    symbol="GOOG",
+                    qty=D("1"),
+                    avg_cost=D("290"),
+                    market_value=D("291"),
+                )
+            )
+            # 12-24 刷新为空仓基准：仅 account_snapshots 有当日行，position_snapshots 为 0 行
+            s.add(
+                AccountSnapshotRow(
+                    snapshot_date=date(2026, 12, 24),
+                    mode="live",
+                    cash=D("3282.84"),
+                    net_liquidation=D("3282.84"),
+                )
+            )
+        with Session(eng) as s:
+            assert expected_positions(s, "live") == {}
+
+        # 空仓基准之后的新买入成交应正常累加
+        with Session(eng) as s, s.begin():
+            s.add(_fill("AMZN", "BUY", 2, datetime(2026, 12, 28, 15, tzinfo=UTC), mode="live"))
+        with Session(eng) as s:
+            assert expected_positions(s, "live") == {"AMZN": D("2")}
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.db
+@needs_db
+def test_reconcile_flat_baseline_after_manual_liquidation(engine: Engine) -> None:
+    """#167（PostgreSQL 集成）：先有旧持仓快照，后 record_snapshot 写入空仓基准，对账应一致。"""
+    old_acct = AccountSnapshot(D("2367.11"), D("3285.82"), D("2367.11"), datetime.now(UTC))
+    old_pos = {"GOOG": Position("GOOG", D("1"), D("290"), D("291"))}
+    flat_acct = AccountSnapshot(D("3282.84"), D("3282.84"), D("3282.84"), datetime.now(UTC))
+    with Session(engine) as s, s.begin():
+        record_snapshot(s, "live", date(2026, 12, 22), old_acct, old_pos)
+        record_snapshot(s, "live", date(2026, 12, 24), flat_acct, {})
+    with Session(engine) as s, s.begin():
+        r = reconcile(s, FakeBroker({}), "live")
+        assert r.ok and r.expected == {} and r.actual == {}
+        assert halt_reason(s, "live") is None
