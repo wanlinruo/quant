@@ -79,9 +79,15 @@ class ReconcileResult:
 
 
 def expected_positions(session: Session, mode: str) -> dict[str, Decimal]:
+    """本地应有持仓：以最近一次账户快照日为基准（空仓日 position_snapshots 为 0 行），
+    叠加该日之后的成交。仅当无账户快照时兼容回退至最近持仓快照日。"""
     last = session.scalar(
-        select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
+        select(func.max(AccountSnapshotRow.snapshot_date)).where(AccountSnapshotRow.mode == mode)
     )
+    if last is None:
+        last = session.scalar(
+            select(func.max(PositionSnapshot.snapshot_date)).where(PositionSnapshot.mode == mode)
+        )
     qty: dict[str, Decimal] = {}
     if last is not None:
         for p in session.scalars(
