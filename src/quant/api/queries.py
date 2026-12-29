@@ -42,6 +42,7 @@ from quant.db.models import (
     SystemFlag,
 )
 from quant.db.models import Fill as FillRow
+from quant.db.snapshots import latest_snapshot_date
 from quant.engine.robustness import ROBUST_KEY
 
 VALIDATION_WINDOW_DAYS = 365
@@ -71,13 +72,8 @@ def accounts(s: Session) -> dict[Mode, bool]:
 
 
 def positions(s: Session, mode: Mode) -> list[Position]:
-    """最近一个快照日的持仓。"""
-    last = s.scalars(
-        select(PositionSnapshot.snapshot_date)
-        .where(PositionSnapshot.mode == mode)
-        .order_by(PositionSnapshot.snapshot_date.desc())
-        .limit(1)
-    ).first()
+    """最近一个快照日的持仓（以 account_snapshots 为准，空仓日返回空列表）。"""
+    last = latest_snapshot_date(s, mode)
     if last is None:
         return []
     rows = s.scalars(

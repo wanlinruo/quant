@@ -27,7 +27,7 @@ from types import FrameType
 from typing import Protocol
 
 import pandas as pd
-from sqlalchemy import Engine, create_engine, func, select
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
 from quant.core.calendar import TradingCalendar, get_calendar
@@ -44,7 +44,8 @@ from quant.data.providers.finnhub import FinnhubAuthError, FinnhubClient, Quote
 from quant.data.providers.fred import FredClient
 from quant.data.providers.massive import MassiveClient
 from quant.data.quota import atomic_write_text
-from quant.db.models import IntradayQuote, PositionSnapshot
+from quant.db.models import IntradayQuote
+from quant.db.snapshots import all_latest_holding_symbols
 from quant.market.board import build_snapshot
 from quant.market.extras_job import run_market_extras
 from quant.market.job import MIN_COVERAGE as DAILY_COVERAGE
@@ -81,16 +82,7 @@ def pick_symbols(
 
 
 def _held(s: Session) -> set[str]:
-    latest = (
-        select(PositionSnapshot.mode, func.max(PositionSnapshot.snapshot_date).label("d"))
-        .group_by(PositionSnapshot.mode)
-        .subquery()
-    )
-    q = select(PositionSnapshot.symbol).join(
-        latest,
-        (PositionSnapshot.mode == latest.c.mode) & (PositionSnapshot.snapshot_date == latest.c.d),
-    )
-    return set(s.scalars(q))
+    return all_latest_holding_symbols(s)
 
 
 def should_poll(cal: TradingCalendar, now: datetime) -> bool:
