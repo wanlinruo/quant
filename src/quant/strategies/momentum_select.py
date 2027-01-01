@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import date, timedelta
 from typing import Any, ClassVar
@@ -33,6 +33,14 @@ class MomentumParams:
     dv_long: int = 120
     earnings_exit: bool = False
     earnings_exit_days: int = 2
+    buffer_rank: int | None = None
+    buffer_replay_months: int = 6
+
+    def __post_init__(self) -> None:
+        if self.buffer_rank is not None and self.buffer_rank < self.top_n:
+            raise ValueError(f"buffer_rank ({self.buffer_rank}) 不能小于 top_n ({self.top_n})")
+        if self.buffer_replay_months < 1:
+            raise ValueError(f"buffer_replay_months 须 ≥ 1：{self.buffer_replay_months}")
 
     @classmethod
     def from_mapping(cls, params: Mapping[str, Any]) -> MomentumParams:
@@ -88,6 +96,43 @@ def rebalance_day(cal: TradingCalendar, d: date) -> date:
     return prev
 
 
+def apply_rank_buffer(
+    ranking: Sequence[str],
+    prev_picks: Sequence[str],
+    top_n: int,
+    buffer_rank: int | None,
+) -> list[str]:
+    """按排名缓冲带选股：保留仍在前 buffer_rank 内的旧持仓，空槽按当月排名补入。"""
+    if buffer_rank is None or not prev_picks:
+        return list(ranking[:top_n])
+    top_k = list(ranking[:buffer_rank])
+    pos = {s: idx for idx, s in enumerate(top_k)}
+    kept = sorted((s for s in prev_picks if s in pos), key=lambda s: pos[s])[:top_n]
+    kept_set = set(kept)
+    for s in ranking:
+        if len(kept) >= top_n:
+            break
+        if s not in kept_set:
+            kept.append(s)
+            kept_set.add(s)
+    return kept
+
+
+def _replay_month_ends(cal: TradingCalendar, me: date, months: int) -> list[date]:
+    """返回以 me 结尾、按时间升序排列的最多 months 个月末交易日。"""
+    out = [me]
+    cur = me
+    for _ in range(months - 1):
+        prev_day = cur.replace(day=1) - timedelta(days=1)
+        prev_me = rebalance_day(cal, prev_day)
+        if prev_me >= cur:
+            break
+        out.append(prev_me)
+        cur = prev_me
+    out.reverse()
+    return out
+
+
 class MomentumSelect(Strategy):
     name = "momentum_select"
     params_type = MomentumParams
@@ -99,13 +144,16 @@ class MomentumSelect(Strategy):
     def __init__(self, calendar: TradingCalendar | None = None) -> None:
         self._cal = calendar or get_calendar()
         self._cache: dict[tuple[date, MomentumParams], list[str]] = {}
+        self._picks_cache: dict[tuple[date, MomentumParams], list[str]] = {}
 
     def symbols(self, params: Mapping[str, Any]) -> list[str]:
         # 候选池随时间变化：由调用方按 Constituents.all_symbols 准备数据
         return []
 
     def warmup_days(self, params: Mapping[str, Any]) -> int:
-        return MomentumParams.from_mapping(params).min_history + 30
+        p = MomentumParams.from_mapping(params)
+        extra = p.buffer_replay_months * 22 if p.buffer_rank is not None else 0
+        return p.min_history + extra + 30
 
     def ranking(self, ctx: Context, me: date, p: MomentumParams) -> list[str]:
         """调仓日 me 的完整排名（全部合格代码，涨幅降序）；按 (me, 参数) 缓存。"""
@@ -120,12 +168,28 @@ class MomentumSelect(Strategy):
             self._cache[key] = rank_momentum(close, volume, members, p)
         return self._cache[key]
 
+    def _picks_for(self, ctx: Context, me: date, p: MomentumParams) -> list[str]:
+        """调仓日 me 的目标入选标的；开启 buffer_rank 时确定性重放最近数个月末，无外部 I/O。"""
+        if p.buffer_rank is None:
+            return self.ranking(ctx, me, p)[: p.top_n]
+        key = (me, p)
+        if key not in self._picks_cache:
+            mes = _replay_month_ends(self._cal, me, p.buffer_replay_months)
+            prev: list[str] = []
+            for d_me in mes:
+                rk = self.ranking(ctx, d_me, p)
+                if not rk:
+                    continue
+                prev = apply_rank_buffer(rk, prev, p.top_n, p.buffer_rank)
+            self._picks_cache[key] = prev
+        return list(self._picks_cache[key])
+
     def target_weights(self, ctx: Context) -> dict[str, float]:
         p = MomentumParams.from_mapping(ctx.params)
         if ctx.universe is None:
             raise ValueError("momentum_select 需要成分股快照（Context.universe）")
         me = rebalance_day(self._cal, ctx.as_of)
-        picks = self.ranking(ctx, me, p)[: p.top_n]
+        picks = self._picks_for(ctx, me, p)
         if p.earnings_exit:
             horizon = ctx.as_of
             for _ in range(p.earnings_exit_days):

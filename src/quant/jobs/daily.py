@@ -74,7 +74,7 @@ JOBS = ("daily_data", "daily_signal", "daily_execute", "daily_report", "market_d
 DATA_RETRIES = 3
 DATA_RETRY_SECONDS = 15 * 60
 COMPARE_DAYS = 45
-UNIVERSE_HISTORY_DAYS = 450  # 动量排序要约 252 个交易日 + 预热
+UNIVERSE_HISTORY_DAYS = 660  # 动量排序 252 交易日 + 6 个月 Rank Buffer 重放历史（#177）
 # 每只股票每季度都有财报：[d − 100 天, d + 45 天] 内应至少有一次
 EARNINGS_RECENT_DAYS = 100
 EARNINGS_AHEAD_DAYS = 45

@@ -120,9 +120,9 @@ class Combo(Strategy):
         "swing": SwingParams,
     }
     param_group_defaults: ClassVar[Mapping[str, Mapping[str, Any]]] = {"swing": V2_SWING}
-    # 择时把动量仓 10% → 5%、V2 仓 15% → 7.5%：阈值必须 < 0.05 才会执行减仓；
-    # 同时足够大，价格漂移不触发来回调仓（动量仓需涨约 40% 才触发）
-    min_weight_diff: ClassVar[float | None] = 0.04
+    # 择时把动量仓 7.5% → 3.75%（30/70）或 10% → 5%（40/60）：阈值须 < 0.0375 才会执行减仓；
+    # 同时足够大，日常价格漂移不触发来回调仓（#177）
+    min_weight_diff: ClassVar[float | None] = 0.03
     max_daily_move: ClassVar[float] = 0.6
     uses_universe: ClassVar[bool] = True
 
@@ -192,14 +192,16 @@ class Combo(Strategy):
             },
             "swing": {s: w * p.swing_weight * b.factor for s, w in b.swing.items() if w > 0},
         }
-        top_n = MomentumParams.from_mapping(p.momentum_params()).top_n
+        mp = MomentumParams.from_mapping(p.momentum_params())
+        cut_rank = mp.buffer_rank if mp.buffer_rank is not None else mp.top_n
         return weights, Attribution(
             sleeves=sleeves, timing_factor=b.factor, exits=dict(b.swing_exits),
-            default_exit={"momentum": f"动量排名跌出前 {top_n}"},
+            default_exit={"momentum": f"动量排名跌出前 {cut_rank}"},
         )  # fmt: skip
 
     def run_explained(self, ctx: Context) -> tuple[dict[str, float], dict[str, Any] | None]:
         p = ComboParams.from_mapping(ctx.params)
+        mp = MomentumParams.from_mapping(p.momentum_params())
         b = self.breakdown(ctx)
         detail: dict[str, Any] = {
             "sleeves": {"momentum": b.momentum, "swing": b.swing},
@@ -213,7 +215,8 @@ class Combo(Strategy):
             "momentum_rank_asof": self._rank_asof(ctx, p)[:RANK_KEEP],
             "universe_size": b.universe_size,
             "rebalance_day": b.rebalance_day.isoformat(),
-            "top_n": MomentumParams.from_mapping(p.momentum_params()).top_n,
+            "top_n": mp.top_n,
+            "buffer_rank": mp.buffer_rank,
         }
         return validate_weights(b.weights), detail
 

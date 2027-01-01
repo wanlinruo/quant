@@ -16,6 +16,7 @@ from quant.strategies.events import EventCalendar
 from quant.strategies.momentum_select import (
     MomentumParams,
     MomentumSelect,
+    apply_rank_buffer,
     rank_momentum,
     rebalance_day,
 )
@@ -152,3 +153,27 @@ def test_registered() -> None:
     s = get_strategy("momentum_select")
     assert s.symbols({}) == []
     assert s.warmup_days({}) == 252 + 30
+    assert s.warmup_days({"buffer_rank": 10}) == 252 + 6 * 22 + 30
+
+
+def test_apply_rank_buffer_and_validation() -> None:
+    ranking = ["S1", "S2", "S3", "S4", "S5", "S6"]
+    assert apply_rank_buffer(ranking, ["S5", "OLD", "S2"], top_n=2, buffer_rank=5) == ["S2", "S5"]
+    assert apply_rank_buffer(ranking, ["S6", "S2"], top_n=2, buffer_rank=5) == ["S2", "S1"]
+    assert apply_rank_buffer(ranking, ["S5"], top_n=2, buffer_rank=None) == ["S1", "S2"]
+    with pytest.raises(ValueError, match="buffer_rank"):
+        MomentumParams.from_mapping({"top_n": 4, "buffer_rank": 3})
+    with pytest.raises(ValueError, match="buffer_replay_months"):
+        MomentumParams.from_mapping({"buffer_replay_months": 0})
+
+
+def test_month_end_rank_buffer_keeps_holding_within_band() -> None:
+    """5-31 C 跳涨反超 A 成为第 1、A 退居第 2：无缓冲换 C，buffer_rank=2 时保留 A。"""
+    close = make_close()
+    close.loc[pd.Timestamp("2024-05-31") :, "C"] *= 2
+    hard = MomentumSelect(CAL)
+    buffered = MomentumSelect(CAL)
+    assert hard.run(ctx(date(2024, 5, 31), {"top_n": 1}, close)) == {"C": 1.0}
+    assert buffered.run(
+        ctx(date(2024, 5, 31), {"top_n": 1, "buffer_rank": 2, "buffer_replay_months": 2}, close)
+    ) == {"A": 1.0}

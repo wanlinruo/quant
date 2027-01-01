@@ -18,7 +18,12 @@ data:
   # 动量仓候选池：新浪日 K + 老虎拆股记录（不占老虎历史日线额度）
   universe: sina
 
-# 组合策略：40% 动量选股 + 60% 七姐妹 V2 + QQQ 波动率择时（#47，用户 2026-10-30 确认；
-# 研究报告 docs/research/2026-10-30-combo.md）
+# 组合策略：30% 动量选股（Rank Buffer 前 10）+ 70% 七姐妹 V2 + QQQ 波动率择时
+# （#177 升级，依据 #175/#176 研究报告 docs/research/2027-01-01-defensive-overlay.md）
 strategy:
   name: combo
+  params:
+    momentum_weight: 0.30
+    swing_weight: 0.70
+    momentum:
+      buffer_rank: 10
