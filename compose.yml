@@ -168,6 +168,8 @@ services:
       TRADING_MODE: ${TRADING_MODE:-paper}
       QUANT_DATABASE_URL: postgresql+psycopg://quant:${POSTGRES_PASSWORD}@postgres:5432/quant
       QUANT_FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      QUANT_ALPACA_API_KEY: ${ALPACA_API_KEY:-}  # 盘前/盘后/夜盘扩展时段只读行情（#93）
+      QUANT_ALPACA_SECRET_KEY: ${ALPACA_SECRET_KEY:-}
       QUANT_FRED_API_KEY: ${FRED_API_KEY:-}  # 盘中新闻/财经日历，与报价顺序调度
       QUANT_MASSIVE_API_KEY: ${MASSIVE_API_KEY:-}  # 追补尚未发布的上一交易日市场日线（#104）
     volumes:
