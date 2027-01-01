@@ -75,9 +75,9 @@ export function MarketFreshness({ market: m, lastJobFinished }: { market: Market
           <div className="market-info-scope">
             <div><b>行情与图表</b><p>盘中约每 10–15 分钟一轮，非同时报价。成交量指标收盘后更新。</p></div>
             <div><b>宏观与资讯</b><p>宏观为日／周频；新闻、财经日历的更新时间见各自区块。</p></div>
-            <div><b>账户与策略</b><p>按账户快照与日线显示；持仓盘中估算见组合页。</p></div>
+            <div><b>账户与策略</b><p>按账户快照与日线显示；盘中与扩展时段（盘前/盘后/夜盘）持仓估算见组合页。</p></div>
           </div>
-          <footer>Finnhub 盘中报价仅供查看</footer>
+          <footer>常规时段 Finnhub 报价；已配置扩展源时组合页提供盘前/盘后/夜盘延迟估算（15 分钟），仅供查看</footer>
         </section>
       )}
     </div>

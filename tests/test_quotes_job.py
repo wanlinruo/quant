@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from api_fixtures import needs_db
 from quant.data.market_store import ETF_SET, MarketStore, gics_path, intraday_snapshot_path
+from quant.data.providers.alpaca import Feed
 from quant.data.providers.base import DataUnavailableError
 from quant.data.providers.finnhub import Quote
 from quant.data.providers.massive import Split
@@ -345,4 +347,133 @@ def test_recovery_does_not_access_source_outside_session_or_after_stop(tmp_path:
         eng, source, tmp_path, NOW, get_calendar(), stop=lambda: True
     )
     assert not source.days
+    eng.dispose()
+
+
+# ---- Alpaca 扩展时段采集（#93）----
+
+
+class FakeAlpaca:
+    def __init__(self, trade_time: datetime) -> None:
+        self.trade_time = trade_time
+        self.ref_calls: list[tuple[date, list[str]]] = []
+        self.snap_calls: list[tuple[str, list[str]]] = []
+
+    def reference_closes(self, symbols: Sequence[str], expected_date: date) -> dict[str, float]:
+        self.ref_calls.append((expected_date, list(symbols)))
+        return {s: 100.0 for s in symbols}
+
+    def snapshots(
+        self,
+        symbols: Sequence[str],
+        *,
+        feed: Feed,
+        ref_close_date: date | None = None,
+        ref_closes: dict[str, float] | None = None,
+    ) -> dict[str, Quote]:
+        self.snap_calls.append((feed, list(symbols)))
+        out: dict[str, Quote] = {}
+        for s in symbols:
+            pc = (ref_closes or {}).get(s) if feed == "overnight" else 100.0
+            out[s] = Quote(
+                price=102.0,
+                prev_close=pc,
+                change_pct=(102.0 - pc) / pc if pc else None,
+                time=self.trade_time,
+            )
+        return out
+
+
+@needs_db
+def test_extended_poll_persists_alpaca_sources_and_skips_homepage_snapshot(
+    db_url: str, tmp_path: Path
+) -> None:
+    from quant.core.calendar import get_calendar
+    from quant.db.models import Fill
+
+    _market(tmp_path)
+    cal = get_calendar()
+    eng = create_engine(db_url)
+    # 盘后 17:00 ET（UTC 22:00）
+    post_now = datetime(2026, 11, 2, 22, 0, tzinfo=UTC)
+    with Session(eng) as s, s.begin():
+        s.add(
+            Fill(
+                broker_order_id="sold1",
+                mode="paper",
+                symbol="SOLD",
+                side="SELL",
+                qty=5,
+                price=Decimal("101"),
+                commission=Decimal(0),
+                filled_at=NOW,
+            )
+        )
+    alpaca = FakeAlpaca(post_now - timedelta(minutes=15))
+    n = quotes.poll_extended_once(eng, alpaca, (), post_now, tmp_path, cal)
+    assert n > 0
+    assert "SOLD" in alpaca.snap_calls[0][1]  # 包含当日已成交标的
+    assert not intraday_snapshot_path(tmp_path).exists()  # 扩展时段不覆盖首页盘中快照
+    with Session(eng) as s:
+        row = s.get(IntradayQuote, "SPY")
+        assert row is not None and row.source == quotes.ALPACA_DSIP_SOURCE
+
+    # 夜盘 21:00 ET（2026-11-03 02:00 UTC）：缓存参考收盘价，落库 alpaca_overnight
+    night_now = datetime(2026, 11, 3, 2, 0, tzinfo=UTC)
+    alpaca_night = FakeAlpaca(night_now - timedelta(minutes=15))
+    ref_cache: dict[date, dict[str, float]] = {}
+    n2 = quotes.poll_extended_once(
+        eng, alpaca_night, (), night_now, tmp_path, cal, ref_cache=ref_cache
+    )
+    assert n2 > 0 and len(alpaca_night.ref_calls) == 1
+    assert alpaca_night.ref_calls[0][0] == date(2026, 11, 2)
+    # 第二轮复用缓存，不再重复拉取 reference_closes
+    quotes.poll_extended_once(
+        eng,
+        alpaca_night,
+        (),
+        night_now + timedelta(minutes=2),
+        tmp_path,
+        cal,
+        ref_cache=ref_cache,
+    )
+    assert len(alpaca_night.ref_calls) == 1
+    with Session(eng) as s:
+        row = s.get(IntradayQuote, "SPY")
+        assert row is not None and row.source == quotes.ALPACA_OVERNIGHT_SOURCE
+    eng.dispose()
+
+
+@needs_db
+def test_late_alpaca_batch_crossing_regular_open_does_not_overwrite_finnhub(
+    db_url: str, tmp_path: Path
+) -> None:
+    from quant.core.calendar import get_calendar
+
+    cal = get_calendar()
+    eng = create_engine(db_url)
+    # 先写入一条常规时段 Finnhub 报价
+    with Session(eng) as s, s.begin():
+        s.add(
+            IntradayQuote(
+                symbol="SPY",
+                price=500.0,
+                prev_close=495.0,
+                change_pct=0.01,
+                quote_time=datetime(2026, 11, 2, 14, 31, tzinfo=UTC),
+                fetched_at=datetime(2026, 11, 2, 14, 31, tzinfo=UTC),
+                source=quotes.SOURCE,
+            )
+        )
+    # 09:29 ET 发起盘前采集，但返回时 clock 已经跨过 09:30 ET 进入 regular
+    pre_start = datetime(2026, 11, 2, 14, 29, tzinfo=UTC)
+    after_open = datetime(2026, 11, 2, 14, 31, tzinfo=UTC)
+    alpaca = FakeAlpaca(pre_start - timedelta(minutes=15))
+    saved = quotes.poll_extended_once(
+        eng, alpaca, (), pre_start, tmp_path, cal, clock=lambda: after_open
+    )
+    assert saved == 0
+    with Session(eng) as s:
+        row = s.get(IntradayQuote, "SPY")
+        assert row is not None and row.source == quotes.SOURCE and row.price == 500.0
     eng.dispose()
