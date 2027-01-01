@@ -29,6 +29,11 @@ data:
   secondary: sina
   universe: sina
 
-# 组合策略：40% 动量选股 + 60% 七姐妹 V2 + QQQ 波动率择时
+# 组合策略：30% 动量选股（Rank Buffer 前 10）+ 70% 七姐妹 V2 + QQQ 波动率择时（#177）
 strategy:
   name: combo
+  params:
+    momentum_weight: 0.30
+    swing_weight: 0.70
+    momentum:
+      buffer_rank: 10

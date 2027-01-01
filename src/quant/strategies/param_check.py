@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import types
 import typing
 from collections.abc import Mapping
 from typing import Any
@@ -40,6 +41,14 @@ def _default(f: dataclasses.Field[Any]) -> Any:
 def _check(name: str, annot: Any, default: Any, v: Any) -> tuple[Any, str | None]:
     """返回（规范化后的值, 错误）。"""
     origin = typing.get_origin(annot)
+    if origin in (types.UnionType, typing.Union):
+        args = typing.get_args(annot)
+        if type(None) in args:
+            if v is None:
+                return None, None
+            non_none = [a for a in args if a is not type(None)]
+            if len(non_none) == 1:
+                return _check(name, non_none[0], default, v)
     if origin is typing.Literal:
         allowed = typing.get_args(annot)
         return (v, None) if v in allowed else (v, f"{name} 须为 {list(allowed)} 之一")

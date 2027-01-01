@@ -188,7 +188,7 @@ def test_backtester_wiring_applies_custom_timing_rule_and_min_weight_diff() -> N
         strat_sym, bars, cal, zero_cost, Decimal("100000"), plan, {}, None, events, universe
     )
     assert bt_none.plan_params.min_weight_diff == Decimal("0.015")
-    assert bt_sym.plan_params.min_weight_diff == Decimal("0.04")
+    assert bt_sym.plan_params.min_weight_diff == Decimal("0.03")
     res_none = bt_none.run(date(2024, 5, 1), date(2024, 6, 28))
     res_sym = bt_sym.run(date(2024, 5, 1), date(2024, 6, 28))
 

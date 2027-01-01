@@ -90,7 +90,7 @@ def test_combo_end_to_end() -> None:
 
 def test_registered() -> None:
     s = get_strategy("combo")
-    assert s.min_weight_diff == 0.04
+    assert s.min_weight_diff == 0.03
     assert s.warmup_days({}) >= 252
 
 
@@ -134,7 +134,9 @@ def test_run_explained_detail_shape() -> None:
     assert set(detail) == {
         "sleeves", "sleeve_weights", "timing_factor", "vol_symbol", "vol_20d", "vol_threshold",
         "momentum_rank", "momentum_rank_asof", "universe_size", "rebalance_day", "top_n",
+        "buffer_rank",
     }  # fmt: skip
+    assert detail["buffer_rank"] is None
     assert set(detail["sleeves"]) == {"momentum", "swing"}
     assert detail["sleeve_weights"] == {"momentum": 0.4, "swing": 0.6}
     assert len(detail["momentum_rank"]) <= 50
@@ -192,3 +194,57 @@ def test_run_explained_ranks_as_of_signal_day() -> None:
         c, date(2024, 6, 10), MomentumParams.from_mapping(p.momentum_params())
     )
     assert detail["momentum_rank_asof"] == want[:50]
+
+
+def test_combo_rp30_and_buffer_rank_param_check_and_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """30/70 + buffer_rank=10 通过面板参数校验、归因离场原因反映缓冲带、配置可加载。"""
+    from pathlib import Path
+
+    import yaml
+
+    from quant.core.settings import load_settings
+    from quant.strategies.param_check import check_params
+
+    cleaned, errs = check_params(
+        "combo",
+        {"momentum_weight": 0.30, "swing_weight": 0.70, "momentum": {"buffer_rank": 10}},
+    )
+    assert errs == []
+    assert cleaned["momentum"]["buffer_rank"] == 10
+    cleaned_none, errs_none = check_params("combo", {"momentum": {"buffer_rank": None}})
+    assert errs_none == []
+    assert cleaned_none["momentum"]["buffer_rank"] is None
+
+    c, base_params = _full_ctx(date(2024, 6, 10))
+    params = {
+        **base_params,
+        "momentum_weight": 0.30,
+        "swing_weight": 0.70,
+        "momentum": {"buffer_rank": 10, "buffer_replay_months": 2},
+    }
+    c2 = Context(
+        as_of=c.as_of,
+        loader=c.loader,
+        params=params,
+        field_loader=c.field_loader,
+        universe=c.universe,
+    )
+    _, attr = Combo(CAL).run_attributed(c2)
+    assert attr.default_exit["momentum"] == "动量排名跌出前 10"
+    _, detail = Combo(CAL).run_explained(c2)
+    assert detail is not None and detail["buffer_rank"] == 10
+
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    s = load_settings()
+    assert s.strategy.name == "combo"
+    assert s.strategy.params["momentum_weight"] == 0.30
+    assert s.strategy.params["swing_weight"] == 0.70
+    assert s.strategy.params["momentum"]["buffer_rank"] == 10
+
+    live_cfg = yaml.safe_load((Path("configs/live.yaml")).read_text(encoding="utf-8"))
+    assert live_cfg["strategy"]["name"] == "combo"
+    assert live_cfg["strategy"]["params"]["momentum_weight"] == 0.30
+    assert live_cfg["strategy"]["params"]["swing_weight"] == 0.70
+    assert live_cfg["strategy"]["params"]["momentum"]["buffer_rank"] == 10
