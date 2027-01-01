@@ -254,6 +254,10 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
   const [filter, setFilter] = useState<"all" | "swing" | "momentum">("all");
   const bySymbol = new Map((intra?.positions ?? []).map((p) => [p.symbol, p]));
   const regular = intra?.session === "regular";
+  const extended = intra != null && intra.session !== "regular" && intra.session !== "closed" && ((intra.positions?.length ?? 0) > 0 || (intra.quotes?.length ?? 0) > 0);
+  const active = regular || extended;
+  const label = !active || regular ? "盘中" : (intra?.session_text ?? "扩展时段");
+  const pnlScope = !active || regular ? "当日" : intra?.session === "post" ? "当日（截至盘后）" : label;
   return (
     <Panel
       title={`持仓${holdings.data ? ` · ${holdings.data.length} 只` : ""}`}
@@ -262,12 +266,12 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
     >
       <div className="muted sm" style={{ marginBottom: 10, lineHeight: 1.8 }} data-testid="portfolio-freshness">
         <div>{intra?.note ?? "盘中估算暂不可用，显示账户快照"}</div>
-        {regular && <div>
-          {intra?.complete ? `盘中持仓市值 ${money(intra.market_value)} · 当日盈亏（费前，含当日已卖出）${signedMoney(intra.day_pnl)}` : "盘中数据不完整，暂不汇总市值与当日盈亏"}
+        {active && <div>
+          {intra?.complete ? `${label}持仓市值 ${money(intra.market_value)} · ${pnlScope}盈亏（费前，含当日已卖出）${signedMoney(intra.day_pnl)}` : `${label}数据不完整，暂不汇总市值与盈亏`}
           {intra?.as_of && ` · 最近报价 ${formatDateTimeET(intra.as_of)} ET`}
         </div>}
-        <div>快照价、市值、仓位和浮动盈亏以账户快照为准；盘中价格约 10–15 分钟一轮，各股时间可能不同</div>
-        {regular && (intra?.positions ?? []).filter((p) => p.qty === 0).map((p) => (
+        <div>快照价、市值、仓位和浮动盈亏以账户快照为准；{extended ? "扩展时段报价延迟约 15 分钟，冷门标的可能无成交" : "盘中价格约 10–15 分钟一轮，各股时间可能不同"}</div>
+        {active && (intra?.positions ?? []).filter((p) => p.qty === 0).map((p) => (
           <div key={p.symbol}>{p.symbol} 今日已卖出 · 费前盈亏 {p.day_pnl == null ? "—" : signedMoney(p.day_pnl)}</div>
         ))}
       </div>
@@ -285,12 +289,12 @@ function HoldingsPanel({ holdings, account, live, intraday: intra }: { holdings:
               { key: "qty", label: "数量", align: "right", render: (r) => qty(r.qty) },
               { key: "avg_cost", label: "成本", align: "right", render: (r) => num(r.avg_cost) },
               { key: "price", label: "快照价", align: "right", render: (r) => (r.price == null ? "—" : num(r.price)) },
-              { key: "intraday_price", label: "盘中价 · 报价时间 ET", align: "right", render: (r) => {
-                const p = regular ? bySymbol.get(r.symbol) : null;
+              { key: "intraday_price", label: `${label}价 · 报价时间 ET`, align: "right", render: (r) => {
+                const p = active ? bySymbol.get(r.symbol) : null;
                 return p?.price != null ? <span className={p.stale ? "warn" : ""}>{num(p.price)} · {formatDateTimeET(p.quote_time)}{p.stale ? "（延迟）" : ""}</span> : "—";
               } },
-              { key: "intraday_pnl", label: "盘中当日盈亏（费前）", align: "right", render: (r) => {
-                const p = regular ? bySymbol.get(r.symbol) : null;
+              { key: "intraday_pnl", label: `${!active || regular ? "盘中当日" : pnlScope}盈亏（费前）`, align: "right", render: (r) => {
+                const p = active ? bySymbol.get(r.symbol) : null;
                 return p?.day_pnl != null ? <span className={tone(p.day_pnl)}>{signedMoney(p.day_pnl)}</span> : "—";
               } },
               { key: "change_pct", label: "快照日涨跌", align: "right", render: (r) => <span className={tone(r.change_pct)}>{r.change_pct == null ? "—" : signedPct(r.change_pct)}</span> },

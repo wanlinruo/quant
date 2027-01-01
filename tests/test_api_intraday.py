@@ -393,3 +393,151 @@ def test_unreconciled_or_old_snapshot_cannot_be_estimated(
     d = client.get("/api/market/intraday?mode=paper").json()
     assert not d["complete"] and "快照过旧" in d["note"]
     eng.dispose()
+
+
+# ---- 扩展时段（盘前/盘后/夜盘）报价与持仓估算（#93）----
+
+
+@needs_db
+def test_post_market_retains_morning_fills_and_full_exit_realized_pnl(
+    client: TestClient, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """盘后必须保留当日常规时段的成交（P0），且完全卖出仓位在无盘后新成交时仍能算已实现盈亏。"""
+    from decimal import Decimal
+
+    import quant.api.intraday_view as iv
+    from quant.db.models import Fill
+
+    _seed_positions(db_url)
+    post_now = datetime(2026, 11, 2, 22, 0, tzinfo=UTC)  # 美东 17:00 盘后
+    eng = create_engine(db_url)
+    with Session(eng) as s, s.begin():
+        # 清仓 QQQ（上午成交，盘后即使没有 QQQ 延迟成交也能按 prev_close 算已实现盈亏）
+        s.add(
+            Fill(
+                mode="paper",
+                broker_order_id="post_exit",
+                symbol="QQQ",
+                side="SELL",
+                qty=10,
+                price=Decimal("505"),
+                commission=Decimal(0),
+                filled_at=OPEN_NOW,
+            )
+        )
+        for sym, price, pc in (
+            ("CRWD", 246.0, 250.4),
+            ("MSFT", 412.0, 400.0),
+            ("AAPL", 202.0, 190.0),
+            # 不给已清仓的 QQQ 写盘后成交，验证回退到盘中 prev_close（495.0）算已实现盈亏
+        ):
+            s.merge(
+                IntradayQuote(
+                    symbol=sym,
+                    price=price,
+                    prev_close=pc,
+                    change_pct=price / pc - 1,
+                    quote_time=post_now - timedelta(minutes=16),
+                    fetched_at=post_now - timedelta(minutes=1),
+                    source="alpaca_dsip",
+                )
+            )
+    eng.dispose()
+    monkeypatch.setattr(iv, "_now", lambda: post_now)
+    d = client.get("/api/market/intraday", params={"mode": "paper"}).json()
+    assert d["session"] == "post" and d["source"] == "Alpaca (delayed SIP)"
+    assert d["stale"] is False and d["complete"] is True
+    pos = {p["symbol"]: p for p in d["positions"]}
+    # CRWD 上午 242.306 买入 391 股，盘后 246.0：391 × (246.0 - 242.306)
+    assert pos["CRWD"]["day_pnl"] == pytest.approx(391 * (246.0 - 242.306))
+    assert pos["MSFT"]["day_pnl"] == pytest.approx(10 * (412.0 - 400.0))
+    assert pos["AAPL"]["day_pnl"] == pytest.approx(5 * (202.0 - 190.0) + 5 * (195.0 - 190.0))
+    assert pos["QQQ"]["qty"] == 0 and pos["QQQ"]["day_pnl"] == pytest.approx(10 * (505.0 - 495.0))
+
+
+@needs_db
+def test_overnight_pnl_identical_before_and_after_et_midnight(
+    client: TestClient, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """夜盘跨美东午夜（23:55 vs 00:05）持仓与盈亏必须完全一致。"""
+    from decimal import Decimal
+
+    import quant.api.intraday_view as iv
+    from quant.db.models import PositionSnapshot
+
+    before_mid = datetime(2026, 11, 3, 4, 55, tzinfo=UTC)  # 美东 11-02 23:55
+    after_mid = datetime(2026, 11, 3, 5, 5, tzinfo=UTC)  # 美东 11-03 00:05
+    eng = create_engine(db_url)
+    with Session(eng) as s, s.begin():
+        s.add(
+            PositionSnapshot(
+                mode="paper",
+                snapshot_date=date(2026, 11, 2),
+                symbol="NVDA",
+                qty=10,
+                avg_cost=Decimal("100"),
+                market_value=Decimal("1300"),
+            )
+        )
+        s.merge(
+            IntradayQuote(
+                symbol="NVDA",
+                price=135.0,
+                prev_close=130.0,
+                change_pct=5.0 / 130.0,
+                quote_time=before_mid - timedelta(minutes=16),
+                fetched_at=before_mid - timedelta(minutes=1),
+                source="alpaca_overnight",
+            )
+        )
+    eng.dispose()
+    monkeypatch.setattr(iv, "_now", lambda: before_mid)
+    d1 = client.get("/api/market/intraday", params={"mode": "paper"}).json()
+    monkeypatch.setattr(iv, "_now", lambda: after_mid)
+    d2 = client.get("/api/market/intraday", params={"mode": "paper"}).json()
+    assert d1["session"] == d2["session"] == "overnight"
+    assert d1["source"] == d2["source"] == "Alpaca (overnight)"
+    assert d1["complete"] is True and d2["complete"] is True
+    assert d1["day_pnl"] == pytest.approx(50.0) and d2["day_pnl"] == pytest.approx(50.0)
+
+
+@needs_db
+def test_old_extended_trade_is_marked_stale_and_excluded_from_total(
+    client: TestClient, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """扩展时段几小时前的旧成交即使刚被轮询到，也要标为延迟且不汇总进总额。"""
+    from decimal import Decimal
+
+    import quant.api.intraday_view as iv
+    from quant.db.models import PositionSnapshot
+
+    night_now = datetime(2026, 11, 3, 7, 0, tzinfo=UTC)  # 美东 11-03 02:00
+    eng = create_engine(db_url)
+    with Session(eng) as s, s.begin():
+        s.add(
+            PositionSnapshot(
+                mode="paper",
+                snapshot_date=date(2026, 11, 2),
+                symbol="NVDA",
+                qty=10,
+                avg_cost=Decimal("100"),
+                market_value=Decimal("1300"),
+            )
+        )
+        s.merge(
+            IntradayQuote(
+                symbol="NVDA",
+                price=135.0,
+                prev_close=130.0,
+                change_pct=5.0 / 130.0,
+                quote_time=night_now - timedelta(hours=3),  # 3 小时前成交
+                fetched_at=night_now - timedelta(minutes=1),  # 采集器本身仍健康
+                source="alpaca_overnight",
+            )
+        )
+    eng.dispose()
+    monkeypatch.setattr(iv, "_now", lambda: night_now)
+    d = client.get("/api/market/intraday", params={"mode": "paper"}).json()
+    assert d["stale"] is False  # 采集器本身未中断
+    assert d["complete"] is False and d["day_pnl"] is None
+    assert d["stale_symbols"] == ["NVDA"]

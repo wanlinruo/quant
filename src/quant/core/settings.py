@@ -191,6 +191,8 @@ class Settings(BaseSettings):
     massive_api_key: SecretStr | None = None  # 首页市场看板（#69），scheduler 使用
     fred_api_key: SecretStr | None = None  # 首页宏观项与经济数据实际值（#69 第 2 批）
     finnhub_api_key: SecretStr | None = None  # 首页新闻与财报日历（#69 第 2 批）
+    alpaca_api_key: SecretStr | None = None  # 扩展时段只读行情（#93，仅 quotes 容器使用）
+    alpaca_secret_key: SecretStr | None = None
     # SEC 要求请求声明联系方式（名称与邮箱）；只发给 SEC，不写日志
     edgar_user_agent: SecretStr | None = None
 

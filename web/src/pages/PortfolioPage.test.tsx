@@ -154,12 +154,31 @@ describe("portfolio intraday estimates", () => {
     expect(screen.queryByText(/盘中持仓市值/)).toBeNull();
     expect(await screen.findByText(/201.00 · 2026-11-02 09:58/)).toBeInTheDocument();
   });
-  it("does not display intraday estimates after close", async () => {
-    mockApi({ ...ROUTES, "/api/market/intraday": [200, { ...INTRA, session: "post", positions: [] }] });
+  it("does not display intraday estimates after close when extended quotes are unavailable", async () => {
+    mockApi({ ...ROUTES, "/api/market/intraday": [200, { ...INTRA, session: "post", session_text: "盘后", positions: [], quotes: [] }] });
     renderPage(<PortfolioPage />, "/portfolio");
     await screen.findByText("$101,000.00");
-    expect(screen.queryByText(/盘中持仓市值/)).toBeNull();
+    expect(screen.queryByText(/持仓市值/)).toBeNull();
     expect(screen.queryByText(/201.00 ·/)).toBeNull();
+  });
+  it("displays extended-hours estimates when Alpaca quotes are available", async () => {
+    mockApi({
+      ...ROUTES,
+      "/api/market/intraday": [200, {
+        ...INTRA,
+        session: "overnight",
+        session_text: "夜盘",
+        source: "Alpaca (overnight)",
+        note: "夜盘：Alpaca 扩展时段报价（延迟 15 分钟）· 仅供查看，交易用收盘日线",
+        market_value: 99300,
+        day_pnl: 800,
+        positions: [{ symbol: "NVDA", qty: 300, price: 202, day_pnl: 600, quote_time: "2026-11-03T01:10:00Z" }],
+      }],
+    });
+    renderPage(<PortfolioPage />, "/portfolio");
+    expect(await screen.findByText(/夜盘持仓市值 \$99,300.00/)).toBeInTheDocument();
+    expect(screen.getByText(/202.00 ·/)).toBeInTheDocument();
+    expect(screen.getByText(/延迟 15 分钟/)).toBeInTheDocument();
   });
   it("requests quotes for the selected account", async () => {
     const fetch = mockApi({ ...withMode("live"), "/api/market/intraday": [200, INTRA] });
